@@ -109,7 +109,7 @@ fun AppRoot(activity: MainActivity, store: Store, tts: TtsManager) {
                     "themes" -> ThemesScreen(store, t, { scr = "settings" }, bump)
                     "voice" -> VoiceScreen(store, tts, t, { scr = "settings" })
                     "permissions" -> PermissionsScreen(store, t, { scr = "settings" }, bump)
-                    "connectors" -> ConnectorsScreen(store, t, { scr = "settings" })
+                    "connectors" -> ConnectorsHub(store, t) { scr = "settings" }
                     "notes" -> NotesScreen(store, t, { scr = "settings" })
                     "browser" -> BrowserScreen(store, t, { scr = "settings" })
                     "terminal" -> TerminalScreen(store, t, { scr = "settings" })
@@ -166,6 +166,7 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
     var roleLabel by remember { mutableStateOf(store.prefs.getString("role_label", if (IS_NOVEX) "novex" else "nova") ?: "user") }
     var lastModel by remember { mutableStateOf("") }
     var lastViaHeavy by remember { mutableStateOf(false) }
+    var connectPrompt by remember { mutableStateOf("") }
 
     fun addMsg(m: ChatMsg) { messages.add(m) }
 
@@ -227,6 +228,14 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
     fun sendMessage(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() || busy) return
+        val conn = Connectors.known(text)
+        if (conn != null) {
+            addMsg(ChatMsg("user", text))
+            connectPrompt = conn
+            addMsg(ChatMsg("assistant", "tap Connect " + Connectors.label(conn) + " below and it opens that connector's screen (token or login goes there).", "connector"))
+            return
+        }
+        connectPrompt = ""
         addMsg(ChatMsg("user", text))
         input = ""
         partial = ""
@@ -407,6 +416,12 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
             items(messages) { m -> MessageBubble(m, t) { openUrl(it) } }
             if (listening) item { Text("listening\u2026 " + partial, color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.padding(8.dp)) }
             if (busy) item { Text("thinking\u2026", color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.padding(8.dp)) }
+            if (connectPrompt.isNotBlank()) item {
+                val k = connectPrompt
+                Column(modifier = Modifier.padding(8.dp)) {
+                    Button(onClick = { ConnectorGate.focus = k; connectPrompt = ""; onNavigate("connectors") }) { Text("Connect " + Connectors.label(k), color = Color(t.bg)) }
+                }
+            }
         }
         if (attach.isNotEmpty()) {
             Row(modifier = Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -693,7 +708,7 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         Row2("Themes & theme editor") { onNavigate("themes") }
         Row2("Voice picker") { onNavigate("voice") }
         Row2("Permissions checklist") { onNavigate("permissions") }
-        Row2("Connectors (GitHub, notifications, links)") { onNavigate("connectors") }
+        Row2("Connectors (GitHub, Gmail, WhatsApp, SMS, Drive, Supabase, calendar, contacts)") { onNavigate("connectors") }
         Row2("Notes & reminders") { onNavigate("notes") }
         Row2("Browser (in-app, readable)") { onNavigate("browser") }
         Row2("Linux Mint terminal (cloud)") { onNavigate("terminal") }
