@@ -505,7 +505,7 @@ fun TerminalScreen(store: Store, t: NovaTheme, onBack: () -> Unit) {
                         running = false
                     }
                 }
-            }.padding(start = 6.dp)) { Text("run", color = Color(t.bg)) }
+            }, modifier = Modifier.padding(start = 6.dp)) { Text("run", color = Color(t.bg)) }
         }
         Column(modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
             Text(out, color = Color(t.text), fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
