@@ -101,7 +101,7 @@ fun AppRoot(activity: MainActivity, store: Store, tts: TtsManager) {
         Surface(modifier = Modifier.fillMaxSize().background(Color(t.bg))) {
             Box(modifier = Modifier.fillMaxSize().background(Color(t.bg))) {
                 when (scr) {
-                    "onboard" -> OnboardingScreen(store, t) { store.onboarded = true; bump(); scr = "chat" }
+                    "onboard" -> OnboardingScreen(store, tts, t) { store.onboarded = true; bump(); scr = "chat" }
                     "chat" -> key(store.accountId, tick) { ChatScreen(activity, store, tts, t, bump) { scr = it } }
                     "settings" -> SettingsScreen(store, t, { scr = "chat" }, { scr = it; bump() })
                     "memory" -> MemoryScreen(store, t, { scr = "settings" }, bump)
@@ -461,22 +461,176 @@ fun runMintCmd(ctx: Context, store: Store, scope: kotlinx.coroutines.CoroutineSc
 }
 
 @Composable
-fun OnboardingScreen(store: Store, t: NovaTheme, onDone: () -> Unit) {
+fun OnboardChip(label: String, selected: Boolean, t: NovaTheme, onPick: () -> Unit) {
+    Text((if (selected) "\u2713 " else "  ") + label, color = if (selected) Color(t.accent) else Color(t.text), fontSize = 14.sp,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        modifier = Modifier.fillMaxWidth().clickable { onPick() }.padding(vertical = 6.dp))
+}
+
+@Composable
+fun OnboardingScreen(store: Store, tts: TtsManager, t: NovaTheme, onDone: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var step by remember { mutableIntStateOf(0) }
+    var callsign by remember { mutableStateOf(store.prefs.getString("ob_callsign", "") ?: "") }
+    var yourName by remember { mutableStateOf(store.prefs.getString("ob_name", "") ?: "") }
+    var language by remember { mutableStateOf(store.prefs.getString("ob_language", "English") ?: "English") }
+    var mainUse by remember { mutableStateOf(store.prefs.getString("ob_main_use", "") ?: "") }
+    var interests by remember { mutableStateOf(store.prefs.getString("ob_interests", "") ?: "") }
+    var project by remember { mutableStateOf(store.prefs.getString("ob_project", "") ?: "") }
+    var voiceName by remember { mutableStateOf(store.voiceName) }
+    var voiceIdx by remember { mutableIntStateOf(0) }
+    var pitchPick by remember { mutableStateOf(store.pitch) }
+    var ratePick by remember { mutableStateOf(store.rate) }
+    var themePick by remember { mutableStateOf(store.themeCode.ifBlank { Themes.encode(Themes.defaultTheme()) }) }
     var qs by remember { mutableIntStateOf(store.quietStart) }
     var qe by remember { mutableIntStateOf(store.quietEnd) }
+    var chatty by remember { mutableStateOf(store.prefs.getString("ob_chattiness", "balanced") ?: "balanced") }
+    var humour by remember { mutableStateOf(store.prefs.getString("ob_humour", "dry") ?: "dry") }
+    var saving by remember { mutableStateOf(false) }
+    val total = 11
+    val titles = listOf("callsign", "name", "language", "main use", "interests", "current project", "voice", "theme", "quiet hours", "chattiness", "humour")
+    val voicePresets = listOf(Triple("deep and calm (default)", DEFAULT_PITCH, DEFAULT_RATE), Triple("balanced", 1.0f, 1.0f), Triple("bright", 1.18f, 1.05f))
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = Color(t.accent), unfocusedBorderColor = Color(t.accent).copy(alpha = 0.35f),
+        cursorColor = Color(t.accent), focusedTextColor = Color(t.text), unfocusedTextColor = Color(t.text)
+    )
+
+    fun finish() {
+        if (saving) return
+        saving = true
+        store.quietStart = qs; store.quietEnd = qe
+        store.pitch = pitchPick; store.rate = ratePick
+        store.voiceName = voiceName
+        store.applyTheme(Themes.decode(themePick) ?: Themes.defaultTheme())
+        tts.applyConfig()
+        val facts = ArrayList<String>()
+        if (callsign.isNotBlank()) facts.add("call me " + callsign.trim())
+        if (yourName.isNotBlank()) facts.add("my name is " + yourName.trim())
+        if (language.isNotBlank()) facts.add("prefers replies in " + language.trim())
+        if (mainUse.isNotBlank()) facts.add("mainly uses this assistant for " + mainUse.trim())
+        if (interests.isNotBlank()) facts.add("interests: " + interests.trim())
+        if (project.isNotBlank()) facts.add("current project: " + project.trim())
+        val merged = (store.factsList() + facts).distinct()
+        val persona = (when (chatty) { "short" -> "keeps answers short"; "chatty" -> "likes longer, chatty answers"; else -> "balanced answer length" }) + ", " + (when (humour) { "none" -> "straight answers, no jokes"; "playful" -> "playful humour is welcome"; else -> "dry, light humour is welcome" })
+        val instr = ArrayList<String>()
+        if (callsign.isNotBlank()) instr.add("Address the user as " + callsign.trim() + ".")
+        if (language.isNotBlank()) instr.add("Reply in " + language.trim() + ".")
+        instr.add("Quiet hours " + String.format(java.util.Locale.US, "%02d:00", qs) + " to " + String.format(java.util.Locale.US, "%02d:00", qe) + " (no proactive messages then).")
+        val instructions = instr.joinToString(" ")
+        store.setFacts(merged); store.persona = persona; store.instructions = instructions
+        store.prefs.edit()
+            .putString("ob_callsign", callsign.trim()).putString("ob_name", yourName.trim())
+            .putString("ob_language", language.trim()).putString("ob_main_use", mainUse.trim())
+            .putString("ob_interests", interests.trim()).putString("ob_project", project.trim())
+            .putString("ob_chattiness", chatty).putString("ob_humour", humour).putString("ob_theme", themePick)
+            .apply()
+        store.mirror()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    Api.call("profile_save", JSONObject().put("account_id", store.accountId).put("facts", JSONArray(merged)).put("persona", persona).put("instructions", instructions))
+                }
+            } catch (e: Exception) { }
+            saving = false
+            onDone()
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().background(Color(t.bg)).systemBarsPadding().padding(16.dp).verticalScroll(rememberScrollState())) {
-        Text(if (IS_NOVEX) "Novex" else "Nova", color = Color(t.accent), fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        Text(if (IS_NOVEX) "Nova's older brother. Own model + heavy models, coding, vision, memory, proactive, themes." else "A small ai built from scratch. Chat, voice, code, device actions, themes, proactive.", color = Color(t.text), fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
-        Text("set your quiet hours (no proactive notifications then)", color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
-            Text("start ", color = Color(t.text)); Text("-", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qs = (qs + 23) % 24 }.padding(6.dp)); Text(String.format(java.util.Locale.US, "%02d:00", qs), color = Color(t.text), fontWeight = FontWeight.Bold); Text("+", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qs = (qs + 1) % 24 }.padding(6.dp))
+        Text(if (IS_NOVEX) "Novex" else "Nova", color = Color(t.accent), fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Text("question " + (step + 1) + " of " + total + " \u00b7 " + titles[step], color = Color(t.accent2), fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
+        when (step) {
+            0 -> {
+                Text("what should it call you?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("a callsign: Ace, boss, sir, your name, anything.", color = Color(t.text).copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+                OutlinedTextField(value = callsign, onValueChange = { callsign = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("e.g. Ace", color = Color(t.text).copy(alpha = 0.4f)) }, colors = fieldColors)
+            }
+            1 -> {
+                Text("what's your name?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("real name or nickname, whatever you want it to know.", color = Color(t.text).copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+                OutlinedTextField(value = yourName, onValueChange = { yourName = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("your name", color = Color(t.text).copy(alpha = 0.4f)) }, colors = fieldColors)
+            }
+            2 -> {
+                Text("which language should it reply in?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                OnboardChip("English", language.trim().equals("English", true), t) { language = "English" }
+                OnboardChip("\u0627\u0644\u0639\u0631\u0628\u064a\u0629", language.trim() == "\u0627\u0644\u0639\u0631\u0628\u064a\u0629", t) { language = "\u0627\u0644\u0639\u0631\u0628\u064a\u0629" }
+                OutlinedTextField(value = language, onValueChange = { language = it }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true, placeholder = { Text("or type another language", color = Color(t.text).copy(alpha = 0.4f)) }, colors = fieldColors)
+            }
+            3 -> {
+                Text("what will you mostly use it for?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(value = mainUse, onValueChange = { mainUse = it }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true, placeholder = { Text("study, code, daily stuff, writing...", color = Color(t.text).copy(alpha = 0.4f)) }, colors = fieldColors)
+            }
+            4 -> {
+                Text("what are you into?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(value = interests, onValueChange = { interests = it }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true, placeholder = { Text("football, games, making apps...", color = Color(t.text).copy(alpha = 0.4f)) }, colors = fieldColors)
+            }
+            5 -> {
+                Text("what are you working on right now?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(value = project, onValueChange = { project = it }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true, placeholder = { Text("a school project, an app, nothing yet", color = Color(t.text).copy(alpha = 0.4f)) }, colors = fieldColors)
+            }
+            6 -> {
+                Text("pick a voice", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                for (i in 0 until voicePresets.size) {
+                    OnboardChip(voicePresets[i].first, voiceIdx == i, t) {
+                        voiceIdx = i; pitchPick = voicePresets[i].second; ratePick = voicePresets[i].third
+                        store.pitch = pitchPick; store.rate = ratePick; tts.applyConfig()
+                    }
+                }
+                val vs = tts.voices()
+                if (vs.isNotEmpty()) {
+                    Text("or a voice from this phone", color = Color(t.accent2), fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                    for (v in vs.take(6)) {
+                        OnboardChip(v.name + "  (" + v.locale + ")", voiceName == v.name, t) {
+                            voiceName = v.name; voiceIdx = 3; store.voiceName = v.name; tts.applyConfig(); tts.preview("hey, this is " + (if (IS_NOVEX) "novex" else "nova") + ".")
+                        }
+                    }
+                }
+                Button(onClick = { tts.preview(if (IS_NOVEX) "hey. it's novex. calmer, older brother energy." else "hey. it's nova. wanna hear what this voice sounds like?") }, modifier = Modifier.padding(top = 6.dp)) { Text("test voice", color = Color(t.bg)) }
+            }
+            7 -> {
+                Text("pick a theme", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                for (p in Themes.presets) {
+                    OnboardChip(p.name + (if (p.name == DEFAULT_THEME_NAME) "  (default)" else ""), themePick == Themes.encode(p), t) { themePick = Themes.encode(p) }
+                }
+            }
+            8 -> {
+                Text("set your quiet hours", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("no proactive notifications then.", color = Color(t.text).copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
+                    Text("start ", color = Color(t.text))
+                    Text("-", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qs = (qs + 23) % 24 }.padding(6.dp))
+                    Text(String.format(java.util.Locale.US, "%02d:00", qs), color = Color(t.text), fontWeight = FontWeight.Bold)
+                    Text("+", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qs = (qs + 1) % 24 }.padding(6.dp))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
+                    Text("end ", color = Color(t.text))
+                    Text("-", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qe = (qe + 23) % 24 }.padding(6.dp))
+                    Text(String.format(java.util.Locale.US, "%02d:00", qe), color = Color(t.text), fontWeight = FontWeight.Bold)
+                    Text("+", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qe = (qe + 1) % 24 }.padding(6.dp))
+                }
+            }
+            9 -> {
+                Text("how much should it say?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                OnboardChip("short and to the point", chatty == "short", t) { chatty = "short" }
+                OnboardChip("balanced", chatty == "balanced", t) { chatty = "balanced" }
+                OnboardChip("chatty, longer answers", chatty == "chatty", t) { chatty = "chatty" }
+            }
+            10 -> {
+                Text("what about humour?", color = Color(t.text), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                OnboardChip("none, keep it straight", humour == "none", t) { humour = "none" }
+                OnboardChip("dry and light", humour == "dry", t) { humour = "dry" }
+                OnboardChip("playful, jokes welcome", humour == "playful", t) { humour = "playful" }
+            }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
-            Text("end ", color = Color(t.text)); Text("-", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qe = (qe + 23) % 24 }.padding(6.dp)); Text(String.format(java.util.Locale.US, "%02d:00", qe), color = Color(t.text), fontWeight = FontWeight.Bold); Text("+", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { qe = (qe + 1) % 24 }.padding(6.dp))
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (step > 0 && !saving) TextButton(onClick = { step-- }) { Text("back", color = Color(t.accent2)) }
+            if (step < total - 1) {
+                Button(onClick = { step++ }, modifier = Modifier.padding(start = 8.dp)) { Text("next", color = Color(t.bg)) }
+            } else {
+                Button(onClick = { finish() }, enabled = !saving, modifier = Modifier.padding(start = 8.dp)) { Text(if (saving) "saving\u2026" else "start", color = Color(t.bg)) }
+            }
         }
-        Text("default theme: " + DEFAULT_THEME_NAME + ". you can change it in Themes later.", color = Color(t.text).copy(alpha = 0.7f), fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
-        Text("abilities start enabled for chat, voice and device basics; tick more in Settings > Permissions. nothing acts without asking unless you allow it.", color = Color(t.text).copy(alpha = 0.7f), fontSize = 12.sp)
-        Button(onClick = { store.quietStart = qs; store.quietEnd = qe; if (store.themeCode.isBlank()) store.applyTheme(Themes.defaultTheme()); onDone() }, modifier = Modifier.padding(top = 18.dp)) { Text("start", color = Color(t.bg)) }
+        Text("abilities start on for chat, voice and device basics. everything else is in Settings > Permissions, nothing acts without asking unless you allow it.", color = Color(t.text).copy(alpha = 0.7f), fontSize = 12.sp, modifier = Modifier.padding(top = 14.dp))
     }
 }
 
