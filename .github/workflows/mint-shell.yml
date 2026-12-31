@@ -1,0 +1,50 @@
+name: Mint shell
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: Command to run in the Linux Mint container
+        required: true
+      run_id:
+        description: Result id
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    container: linuxmintd/mint22.2-amd64
+    timeout-minutes: 10
+    steps:
+      - name: Run the command
+        env:
+          CMD: ${{ github.event.inputs.command }}
+          RUN_ID: ${{ github.event.inputs.run_id }}
+        run: |
+          set +e
+          export DEBIAN_FRONTEND=noninteractive
+          OUT=$(timeout 240 bash -lc "$CMD" 2>&1)
+          CODE=$?
+          OUT_ESC=$(printf '%s' "$OUT" | tail -c 12000 | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))')
+          mkdir -p /tmp/result
+          printf '{"id":"%s","command":%s,"exit":%s,"output":%s}' "$RUN_ID" "$CMD_JSON" "$CODE" "$OUT_ESC" > /tmp/result/out.json
+          cat /tmp/result/out.json
+        # CMD_JSON is filled in the next step by python
+      - name: Publish result to branch mint-shell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.inputs.run_id }}
+        run: |
+          if [ -f /tmp/result/out.json ]; then RES=/tmp/result/out.json; else RES=$(mktemp); echo '{"error":"no output"}' > $RES; fi
+          B64=$(base64 -w0 "$RES")
+          API="https://api.github.com/repos/${{ github.repository }}/contents/runs/$RUN_ID.json"
+          # ensure branch exists
+          BR=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/git/ref/heads/mint-shell")
+          if [ "$BR" != "200" ]; then
+            SHA=$(curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/git/ref/heads/main" | python3 -c 'import sys,json;print(json.load(sys.stdin)["object"]["sha"])')
+            curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/git/refs" -d "{\"ref\":\"refs/heads/mint-shell\",\"sha\":\"$SHA\"}" > /dev/null
+          fi
+          curl -s -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" "$API" -d "{\"message\":\"mint run $RUN_ID\",\"content\":\"$B64\",\"branch\":\"mint-shell\"}" | head -c 200
