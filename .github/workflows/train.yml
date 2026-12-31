@@ -1,11 +1,20 @@
-name: Train Nova model
+name: Train Nova + Novex models
 
 on:
   workflow_dispatch:
     inputs:
-      steps:
-        description: Training steps
-        default: '1500'
+      steps_nova:
+        description: Training steps for nova (long run, stops at max_minutes_nova anyway)
+        default: '200000'
+      max_minutes_nova:
+        description: Time budget for nova in minutes (no real cap: stops early only at this budget and saves)
+        default: '330'
+      steps_novex:
+        description: Training steps for novex
+        default: '5000'
+      max_minutes_novex:
+        description: Time budget for novex in minutes (hard 15 minute cap)
+        default: '15'
   push:
     branches: [main]
     paths:
@@ -17,6 +26,11 @@ permissions:
 jobs:
   train:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [nova, novex]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,25 +40,57 @@ jobs:
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install numpy
-      - name: Build corpus and train
+      - name: Fetch distillation pairs for ${{ matrix.edition }}
         run: |
-          python model/build_corpus.py
-          python model/train.py --steps ${{ github.event.inputs.steps || 1500 }} --out model/out
-      - name: Publish model files to release model-latest
+          curl -sS -m 90 -X POST "https://wwomsattpwhyddvweutj.supabase.co/functions/v1/${{ matrix.edition }}-chat" \
+            -H "apikey: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Content-Type: application/json" \
+            -d '{"action":"distill_export","account_id":"ace"}' -o /tmp/distill.json || true
+          python3 - <<'PY'
+          import json
+          ed = "${{ matrix.edition }}"
+          try:
+              j = json.load(open("/tmp/distill.json", encoding="utf-8"))
+              c = (j.get("corpus") or "").strip()
+              if c:
+                  open(f"model/distill_{ed}.txt", "w", encoding="utf-8").write(c + "\n")
+                  print(ed, "distill pairs fetched:", j.get("pairs", 0))
+              else:
+                  print(ed, "no distill pairs yet:", str(j)[:160])
+          except Exception as e:
+              print("distill fetch skipped:", e)
+          PY
+      - name: Build corpora
+        run: python model/build_corpus.py
+      - name: Train ${{ matrix.edition }}
+        run: |
+          if [ "${{ matrix.edition }}" = "nova" ]; then
+            STEPS="${{ github.event.inputs.steps_nova || '200000' }}"
+            MIN="${{ github.event.inputs.max_minutes_nova || '330' }}"
+          else
+            STEPS="${{ github.event.inputs.steps_novex || '5000' }}"
+            MIN="${{ github.event.inputs.max_minutes_novex || '15' }}"
+          fi
+          echo "training ${{ matrix.edition }}: steps=$STEPS max_minutes=$MIN"
+          python model/train.py --edition ${{ matrix.edition }} --steps $STEPS --max-minutes $MIN --out model/out_${{ matrix.edition }}
+      - name: Show model card
+        run: cat model/out_${{ matrix.edition }}/model_card.json
+      - name: Publish ${{ matrix.edition }} model files to its own release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: model-latest
-          name: Nova model (latest)
-          body: 'From-scratch Nova v0 model: tokenizer.json, weights.bin, config.json, model_card.json. Fetched live by the nova-chat and novex-chat Edge Functions.'
+          tag_name: ${{ matrix.edition == 'nova' && 'model-latest' || 'model-novex-latest' }}
+          name: ${{ matrix.edition == 'nova' && 'Nova model (latest)' || 'Novex model (latest)' }}
+          body: 'From-scratch ${{ matrix.edition }} model: tokenizer.json, weights.bin, config.json, model_card.json. Fetched live by the ${{ matrix.edition }}-chat Edge Function.'
           files: |
-            model/out/tokenizer.json
-            model/out/weights.bin
-            model/out/config.json
-            model/out/model_card.json
+            model/out_${{ matrix.edition }}/tokenizer.json
+            model/out_${{ matrix.edition }}/weights.bin
+            model/out_${{ matrix.edition }}/config.json
+            model/out_${{ matrix.edition }}/model_card.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nova-model
-          path: model/out/
+          name: model-${{ matrix.edition }}
+          path: model/out_${{ matrix.edition }}/
