@@ -1,0 +1,211 @@
+name: Train tier models (baby -> kid -> preteen -> teen)
+
+on:
+  workflow_dispatch:
+    inputs:
+      editions:
+        description: 'which editions: both | nova | novex'
+        default: 'both'
+      tiers:
+        description: 'tiers to train, comma separated (baby,kid,preteen,teen)'
+        default: 'baby'
+      max_minutes:
+        description: 'time budget per model in minutes'
+        default: '240'
+      ship:
+        description: 'if every model passes the gate: bump the app version + tier, commit (triggers the single APK build)'
+        default: 'false'
+  push:
+    branches: [main]
+    paths:
+      - 'model/tier_trigger.txt'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          EDS: ${{ github.event.inputs.editions || 'both' }}
+          TIERS: ${{ github.event.inputs.tiers || 'baby' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          eds = os.environ.get("EDS", "both").strip()
+          ed_list = ["nova", "novex"] if eds == "both" else [e.strip() for e in eds.split(",") if e.strip()]
+          tiers = [t.strip() for t in os.environ.get("TIERS", "baby").split(",") if t.strip()]
+          include = [{"edition": e, "tier": t} for e in ed_list for t in tiers]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": include}) + "\n")
+          print(include)
+          PY
+
+  train:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install torch (CPU) and numpy
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy
+      - name: Fetch distillation pairs and learned words
+        run: |
+          curl -sS -m 90 -X POST "https://wwomsattpwhyddvweutj.supabase.co/functions/v1/${{ matrix.edition }}-chat" \
+            -H "apikey: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Content-Type: application/json" \
+            -d '{"action":"distill_export","account_id":"ace"}' -o /tmp/distill.json || true
+          python3 - <<'PY'
+          import json
+          ed = "${{ matrix.edition }}"
+          try:
+              j = json.load(open("/tmp/distill.json", encoding="utf-8"))
+              c = (j.get("corpus") or "").strip()
+              if c:
+                  open("model/distill_shared.txt", "w", encoding="utf-8").write(c + "\n")
+                  print(ed, "distill pairs fetched:", j.get("pairs", 0))
+              else:
+                  print(ed, "no distill pairs yet:", str(j)[:160])
+          except Exception as e:
+              print("distill fetch skipped:", e)
+          PY
+          curl -sS -m 90 -X POST "https://wwomsattpwhyddvweutj.supabase.co/functions/v1/${{ matrix.edition }}-chat" \
+            -H "apikey: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Content-Type: application/json" \
+            -d '{"action":"vocab_export"}' -o /tmp/vocab.json || true
+          python3 - <<'PY'
+          import json
+          try:
+              j = json.load(open("/tmp/vocab.json", encoding="utf-8"))
+              ws = j.get("words") or []
+              if ws:
+                  open("model/learned_words.txt", "w", encoding="utf-8").write("\n".join(ws) + "\n")
+                  print("learned words fetched:", len(ws))
+              else:
+                  print("no learned words yet:", str(j)[:160])
+          except Exception as e:
+              print("vocab fetch skipped:", e)
+          PY
+      - name: Build base corpora
+        run: python model/build_corpus.py
+      - name: Unpack the tier code (model/tier_pack.b64)
+        run: |
+          if [ -f model/tier_pack.b64 ]; then
+            tr -d '\n' < model/tier_pack.b64 | base64 -d | tar xzf - -C model
+          fi
+          ls -la model/curriculum.py model/build_tiers.py model/bench.py model/train.py
+      - name: Build the ${{ matrix.tier }} dataset for ${{ matrix.edition }}
+        run: python model/build_tiers.py --edition ${{ matrix.edition }} --tier ${{ matrix.tier }}
+      - name: Train ${{ matrix.edition }} ${{ matrix.tier }} (preset config) + benchmark
+        run: |
+          MIN="${{ github.event.inputs.max_minutes || '240' }}"
+          echo "training ${{ matrix.edition }} tier ${{ matrix.tier }} max_minutes=$MIN"
+          python model/train.py --edition ${{ matrix.edition }} --tier ${{ matrix.tier }} --max-minutes "$MIN" --out model/out_${{ matrix.edition }}_${{ matrix.tier }}
+      - name: Show model card
+        run: cat model/out_${{ matrix.edition }}_${{ matrix.tier }}/model_card.json
+      - name: Gate on the benchmark
+        id: gate
+        run: |
+          python3 - <<'PY'
+          import json, os
+          card = json.load(open("model/out_${{ matrix.edition }}_${{ matrix.tier }}/model_card.json"))
+          b = card.get("bench") or {}
+          passed = bool(card.get("gate_passed"))
+          print("tier", card.get("tier"), "chat", b.get("chat_passed"), "/", b.get("chat_total"), "=", b.get("chat_rate"), "gate", b.get("gate"))
+          print("coding", b.get("coding_passed"), "/", b.get("coding_total"), "=", b.get("coding_rate"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("passed=" + ("true" if passed else "false") + "\n")
+          PY
+      - name: Publish the per-tier release (model-${{ matrix.edition }}-${{ matrix.tier }}-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: model-${{ matrix.edition }}-${{ matrix.tier }}-latest
+          name: ${{ matrix.edition }} model · ${{ matrix.tier }} tier
+          body: 'Tier ${{ matrix.edition }}/${{ matrix.tier }} from-scratch model: tokenizer.json, weights.bin, config.json, model_card.json (benchmark scores inside). Gate passed: ${{ steps.gate.outputs.passed }}.'
+          files: |
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/tokenizer.json
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/weights.bin
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/config.json
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/model_card.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Go live with the new tier model (only when the gate passed)
+        if: steps.gate.outputs.passed == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ matrix.edition == 'nova' && 'model-latest' || 'model-novex-latest' }}
+          name: ${{ matrix.edition == 'nova' && 'Nova model (latest)' || 'Novex model (latest)' }}
+          body: 'From-scratch ${{ matrix.edition }} model at the ${{ matrix.tier }} tier, gated on the 30-prompt benchmark. tokenizer.json, weights.bin, config.json, model_card.json. Fetched live by the ${{ matrix.edition }}-chat Edge Function.'
+          files: |
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/tokenizer.json
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/weights.bin
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/config.json
+            model/out_${{ matrix.edition }}_${{ matrix.tier }}/model_card.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-${{ matrix.edition }}-${{ matrix.tier }}
+          path: model/out_${{ matrix.edition }}_${{ matrix.tier }}/
+
+  ship:
+    needs: [prepare, train]
+    if: success() && github.event_name == 'workflow_dispatch' && github.event.inputs.ship == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Bump version + MODEL_TIER (only if every model passed its gate), commit and push
+        run: |
+          python3 - <<'PY'
+          import json, glob, re, subprocess, sys
+          tiers_done = "${{ github.event.inputs.tiers || 'baby' }}".split(",")
+          tier = tiers_done[-1].strip()
+          cards = glob.glob("artifacts/**/model_card.json", recursive=True)
+          if not cards:
+              print("no model cards found in artifacts"); sys.exit(1)
+          for c in cards:
+              card = json.load(open(c))
+              print(c, "tier", card.get("tier"), "gate_passed", card.get("gate_passed"), "chat_rate", (card.get("bench") or {}).get("chat_rate"))
+              if not card.get("gate_passed"):
+                  print("GATE FAILED: not shipping"); sys.exit(1)
+          p = "app/build.gradle.kts"
+          s = open(p).read()
+          m = re.search(r"versionCode\s*=\s*(\d+)", s)
+          s = re.sub(r"versionCode\s*=\s*\d+", "versionCode = " + str(int(m.group(1)) + 1), s, count=1)
+          m = re.search(r'versionName\s*=\s*"(\d+)\.(\d+)"', s)
+          major, minor = int(m.group(1)), int(m.group(2)) + 1
+          if minor >= 10:
+              major, minor = major + 1, 0
+          s = re.sub(r'versionName\s*=\s*"\d+\.\d+"', 'versionName = "%d.%d"' % (major, minor), s, count=1)
+          s = re.sub(r'System\.getenv\("MODEL_TIER"\) \?: "[a-z]+"', 'System.getenv("MODEL_TIER") ?: "' + tier + '"', s)
+          open(p, "w").write(s)
+          json.dump({"edition": "both", "tier": tier, "shipped": True}, open("model/tier_state.json", "w"), indent=2)
+          print(s)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/build.gradle.kts model/tier_state.json
+          git commit -m "Ship ${{ github.event.inputs.tiers || 'baby' }} tier with the app build (version bump + tier label)
+
+          - Pally" || echo "nothing to commit"
+          git push origin HEAD:main

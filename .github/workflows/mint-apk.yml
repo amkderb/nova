@@ -1,0 +1,118 @@
+name: Mint APK build (compile in the Linux Mint cloud shell)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Result id
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.9'
+      - name: Build Nova + Novex APKs inside the Mint cloud shell
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          yes | sdkmanager --licenses > /dev/null 2>&1
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" > /tmp/sdk.log 2>&1
+          gradle assembleNovaDebug assembleNovexDebug --no-daemon --stacktrace > /tmp/build.log 2>&1
+          CODE=$?
+          echo "exit=$CODE" >> "$GITHUB_OUTPUT"
+          tail -40 /tmp/build.log
+      - name: Collect the full APKs
+        if: steps.build.outputs.exit == '0'
+        run: |
+          set -e
+          SHORT="$(echo $GITHUB_SHA | cut -c1-7)"
+          rm -rf out && mkdir -p out
+          for F in nova novex; do
+            D="app/build/outputs/apk/$F/debug"
+            A64="$(find "$D" -maxdepth 1 -name '*arm64-v8a*.apk' | head -1)"
+            A32="$(find "$D" -maxdepth 1 -name '*armeabi-v7a*.apk' | head -1)"
+            UNI="$(find "$D" -maxdepth 1 -name '*universal*.apk' | head -1)"
+            if [ -z "$A64" ]; then A64="$UNI"; fi
+            if [ -z "$A32" ]; then A32="$UNI"; fi
+            test -n "$A64"
+            test -n "$A32"
+            cp "$A64" "out/$F-arm64-$SHORT.apk"
+            cp "$A32" "out/$F-arm32-$SHORT.apk"
+          done
+          ls -la out
+      - name: Publish the APKs to the mint-latest release
+        if: steps.build.outputs.exit == '0'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mint-latest
+          name: Mint cloud APKs (latest)
+          body: 'Full Nova + Novex APKs compiled inside the Linux Mint cloud shell (mint-apk workflow), newest build on top. Tap the .apk with the newest short code.'
+          files: out/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Write the result (links, sizes, sha256) to the mint-shell results branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.inputs.run_id }}
+          BUILD_EXIT: ${{ steps.build.outputs.exit }}
+        run: |
+          python3 - <<'PY'
+          import json, os, glob, hashlib, base64, urllib.request, datetime
+          rid = os.environ.get("RUN_ID", "unknown")
+          exit_code = int(os.environ.get("BUILD_EXIT") or "1")
+          repo = "${{ github.repository }}"
+          apks = []
+          for p in sorted(glob.glob("out/*.apk")):
+              b = open(p, "rb").read()
+              name = os.path.basename(p)
+              apks.append({
+                  "name": name,
+                  "url": "https://github.com/" + repo + "/releases/download/mint-latest/" + name,
+                  "size_mb": round(len(b) / 1048576, 2),
+                  "sha256": hashlib.sha256(b).hexdigest(),
+              })
+          log = ""
+          for cand in ("/tmp/build.log", "/tmp/sdk.log"):
+              try:
+                  log += "\n--- " + cand + " ---\n" + open(cand).read()[-4000:]
+              except Exception:
+                  pass
+          res = {"id": rid, "exit": (exit_code if apks else 1), "output": log[-6000:], "apks": apks,
+                 "at": datetime.datetime.utcnow().isoformat() + "Z"}
+          token = os.environ["GH_TOKEN"]
+          api = "https://api.github.com/repos/" + repo
+          def req(method, url, data=None):
+              r = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, method=method,
+                  headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(r) as resp:
+                      return resp.status, json.loads(resp.read().decode() or "{}")
+              except Exception as e:
+                  return 0, {"error": str(e)}
+          st, ref = req("GET", api + "/git/ref/heads/mint-shell")
+          if st != 200:
+              st2, main = req("GET", api + "/git/ref/heads/main")
+              req("POST", api + "/git/refs", {"ref": "refs/heads/mint-shell", "sha": main["object"]["sha"]})
+          path = "runs/" + rid + ".json"
+          content = base64.b64encode(json.dumps(res).encode()).decode()
+          st, cur = req("GET", api + "/contents/" + path + "?ref=mint-shell")
+          body = {"message": "mint apk " + rid, "content": content, "branch": "mint-shell"}
+          if st == 200 and "sha" in cur:
+              body["sha"] = cur["sha"]
+          req("PUT", api + "/contents/" + path, body)
+          print(json.dumps({"id": rid, "exit": res["exit"], "apks": apks}))
+          PY
