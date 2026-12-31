@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -40,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -94,27 +94,28 @@ data class Attachment(val kind: String, val name: String, val mime: String, val 
 @Composable
 fun AppRoot(activity: MainActivity, store: Store, tts: TtsManager) {
     var tick by remember { mutableIntStateOf(0) }
-    var screen by remember { mutableStateOf(if (store.onboarded) "chat" else "onboard") }
+    var scr by remember { mutableStateOf(if (store.onboarded) "chat" else "onboard") }
     val t = remember(tick) { store.theme() }
     val bump: () -> Unit = { tick++ }
     MaterialTheme(colorScheme = colorSchemeFor(t)) {
         Surface(modifier = Modifier.fillMaxSize().background(Color(t.bg))) {
             Box(modifier = Modifier.fillMaxSize().background(Color(t.bg))) {
-                when (screen) {
-                    "onboard" -> OnboardingScreen(store, t) { store.onboarded = true; bump(); screen = "chat" }
-                    "chat" -> ChatScreen(activity, store, tts, t, bump) { screen = it }
-                    "settings" -> SettingsScreen(store, t, { screen = "chat" }, { screen = it; bump() })
-                    "memory" -> MemoryScreen(store, t, { screen = "settings" }, bump)
-                    "import" -> ImportScreen(store, t, { screen = "settings" }, bump)
-                    "themes" -> ThemesScreen(store, t, { screen = "settings" }, bump)
-                    "voice" -> VoiceScreen(store, tts, t, { screen = "settings" })
-                    "permissions" -> PermissionsScreen(store, t, { screen = "settings" }, bump)
-                    "connectors" -> ConnectorsScreen(store, t, { screen = "settings" })
-                    "notes" -> NotesScreen(store, t, { screen = "settings" })
-                    "browser" -> BrowserScreen(store, t, { screen = "settings" })
-                    "terminal" -> TerminalScreen(store, t, { screen = "settings" })
-                    "screencontrol" -> ScreenControlScreen(store, t, { screen = "settings" })
-                    else -> ChatScreen(activity, store, tts, t, bump) { screen = it }
+                when (scr) {
+                    "onboard" -> OnboardingScreen(store, t) { store.onboarded = true; bump(); scr = "chat" }
+                    "chat" -> key(store.accountId, tick) { ChatScreen(activity, store, tts, t, bump) { scr = it } }
+                    "settings" -> SettingsScreen(store, t, { scr = "chat" }, { scr = it; bump() })
+                    "memory" -> MemoryScreen(store, t, { scr = "settings" }, bump)
+                    "import" -> ImportScreen(store, t, { scr = "settings" }, bump)
+                    "themes" -> ThemesScreen(store, t, { scr = "settings" }, bump)
+                    "voice" -> VoiceScreen(store, tts, t, { scr = "settings" })
+                    "permissions" -> PermissionsScreen(store, t, { scr = "settings" }, bump)
+                    "connectors" -> ConnectorsScreen(store, t, { scr = "settings" })
+                    "notes" -> NotesScreen(store, t, { scr = "settings" })
+                    "browser" -> BrowserScreen(store, t, { scr = "settings" })
+                    "terminal" -> TerminalScreen(store, t, { scr = "settings" })
+                    "screencontrol" -> ScreenControlScreen(store, t, { scr = "settings" })
+                    "accounts" -> AccountsScreen(store, t, { scr = "settings" }, { bump(); scr = "chat" })
+                    else -> key(store.accountId, tick) { ChatScreen(activity, store, tts, t, bump) { scr = it } }
                 }
             }
         }
@@ -175,17 +176,14 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
         scope.launch {
             val res = withContext(Dispatchers.IO) { DeviceActions.execute(ctx, store, act) }
             addMsg(ChatMsg("assistant", res, "device"))
-            if (type == "note") {
-                try { withContext(Dispatchers.IO) { Api.call("notes_add", JSONObject().put("account_id", store.accountId).put("text", act.optString("text")).put("kind", "note")) } } catch (e: Exception) { }
-            }
-            if (type == "reminder") {
-                try {
-                    val b = JSONObject().put("account_id", store.accountId).put("text", act.optString("text")).put("kind", "reminder")
+            try {
+                if (type == "note") withContext(Dispatchers.IO) { Api.call("notes_add", JSONObject().put("account_id", store.accountId).put("text", act.optString("text")).put("kind", "note")) }
+                if (type == "reminder") {
                     val at = DeviceActions.resolveTime(act)
-                    b.put("due_at", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(java.util.Date(at)))
-                    withContext(Dispatchers.IO) { Api.call("notes_add", b) }
-                } catch (e: Exception) { }
-            }
+                    val iso = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(java.util.Date(at))
+                    withContext(Dispatchers.IO) { Api.call("notes_add", JSONObject().put("account_id", store.accountId).put("text", act.optString("text")).put("kind", "reminder").put("due_at", iso)) }
+                }
+            } catch (e: Exception) { }
         }
     }
 
@@ -207,18 +205,9 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
         busy = true
         scope.launch {
             val cmd = Commands.parse(text)
-            if (cmd != null) {
-                requestAction(cmd.first, cmd.second)
-                busy = false
-                return@launch
-            }
+            if (cmd != null) { requestAction(cmd.first, cmd.second); busy = false; return@launch }
             try {
-                val body = JSONObject()
-                    .put("account_id", store.accountId)
-                    .put("message", text)
-                    .put("coding", coding)
-                    .put("web", web && store.permit("web"))
-                    .put("local_time", Api.nowIso())
+                val body = JSONObject().put("account_id", store.accountId).put("message", text).put("coding", coding).put("web", web && store.permit("web")).put("local_time", Api.nowIso())
                 if (sessionId.isNotBlank()) body.put("session_id", sessionId)
                 if (IS_NOVEX && attach.isNotEmpty()) {
                     val arr = JSONArray()
@@ -241,8 +230,7 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
                 val imgs = ArrayList<String>()
                 val ia = r.optJSONArray("images")
                 if (ia != null) for (i in 0 until ia.length()) imgs.add(ia.optString(i))
-                var note = r.optString("note", "")
-                if (model == "nova-v0" && IS_NOVEX && note.isBlank() && store.permit("chat")) note = ""
+                val note = r.optString("note", "")
                 val acts = r.optJSONArray("actions")
                 if (acts != null) {
                     for (i in 0 until acts.length()) {
@@ -305,14 +293,13 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val upd = o.optString("updated_at", "").take(16).replace("T", " ")
-                    out.add(Pair(o.optString("id"), o.optString("title", "chat") + "  ·  " + upd))
+                    out.add(Pair(o.optString("id"), o.optString("title", "chat") + "  \u00b7  " + upd))
                 }
                 sessions = out
             } catch (e: Exception) { sessions = listOf() }
         }
     }
 
-    // profile refresh + last session
     LaunchedEffect(Unit) {
         try {
             val r = withContext(Dispatchers.IO) { Api.call("profile_get", JSONObject().put("account_id", store.accountId)) }
@@ -329,7 +316,6 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
         if (store.lastSession.isNotBlank() && messages.isEmpty()) loadSession(store.lastSession)
     }
 
-    // wake word handoff
     val wakeN = activity.wakeEvents.intValue
     LaunchedEffect(wakeN) {
         if (wakeN > 0) {
@@ -347,8 +333,7 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
                     val bytes = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0) }
                     if (bytes.isEmpty()) { addMsg(ChatMsg("assistant", "couldn't read that image", "device")); return@launch }
                     if (bytes.size > 3_500_000) { addMsg(ChatMsg("assistant", "image too big, pick one under 3.5 MB", "device")); return@launch }
-                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                    attach = attach + Attachment("image", "image", mime, "", b64)
+                    attach = attach + Attachment("image", "image", mime, "", Base64.encodeToString(bytes, Base64.NO_WRAP))
                 } catch (e: Exception) { addMsg(ChatMsg("assistant", "couldn't read that image", "device")) }
             }
         }
@@ -364,11 +349,8 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
         }
     }
     val audioPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) startListening(true) }
-    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    LaunchedEffect(Unit) { try { notifPerm.launch(android.Manifest.permission.POST_NOTIFICATIONS) } catch (e: Exception) { } }
 
     LaunchedEffect(messages.size, busy) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1) }
-
     fun openUrl(u: String) { try { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) } catch (e: Exception) { } }
 
     Column(modifier = Modifier.fillMaxSize().background(Color(t.bg)).systemBarsPadding().imePadding().padding(6.dp)) {
@@ -510,19 +492,22 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
     val audioPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) { WakeService.start(ctx); wake = true; store.wakeOn = true }
     }
-    fun row(label: String, action: () -> Unit) { Text(label, color = Color(t.text), fontSize = 15.sp, modifier = Modifier.fillMaxWidth().clickable { action() }.padding(vertical = 10.dp)) }
+    @Composable fun Row2(label: String, action: () -> Unit) {
+        Text(label, color = Color(t.text), fontSize = 15.sp, modifier = Modifier.fillMaxWidth().clickable { action() }.padding(vertical = 10.dp))
+    }
     Column(modifier = Modifier.fillMaxSize().background(Color(t.bg)).systemBarsPadding().padding(12.dp).verticalScroll(rememberScrollState())) {
         Row(verticalAlignment = Alignment.CenterVertically) { Text("< back", color = Color(t.accent), modifier = Modifier.clickable { onBack() }.padding(6.dp)); Text("settings", color = Color(t.accent), fontSize = 20.sp, fontWeight = FontWeight.Bold) }
-        row("Profile & memory (facts, persona)") { onNavigate("memory") }
-        row("Import from another AI") { onNavigate("import") }
-        row("Themes & theme editor") { onNavigate("themes") }
-        row("Voice picker") { onNavigate("voice") }
-        row("Permissions checklist") { onNavigate("permissions") }
-        row("Connectors (GitHub, notifications, links)") { onNavigate("connectors") }
-        row("Notes & reminders") { onNavigate("notes") }
-        row("Browser (in-app, readable)") { onNavigate("browser") }
-        row("Linux Mint terminal (cloud)") { onNavigate("terminal") }
-        row("Screen control panel") { onNavigate("screencontrol") }
+        Row2("Accounts (login, switch, same memory on any phone)") { onNavigate("accounts") }
+        Row2("Profile & memory (facts, persona)") { onNavigate("memory") }
+        Row2("Import from another AI") { onNavigate("import") }
+        Row2("Themes & theme editor") { onNavigate("themes") }
+        Row2("Voice picker") { onNavigate("voice") }
+        Row2("Permissions checklist") { onNavigate("permissions") }
+        Row2("Connectors (GitHub, notifications, links)") { onNavigate("connectors") }
+        Row2("Notes & reminders") { onNavigate("notes") }
+        Row2("Browser (in-app, readable)") { onNavigate("browser") }
+        Row2("Linux Mint terminal (cloud)") { onNavigate("terminal") }
+        Row2("Screen control panel") { onNavigate("screencontrol") }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Text("Wake word \"" + wakeWords().first() + "\"", color = Color(t.text), modifier = Modifier.weight(1f))
             Switch(checked = wake, onCheckedChange = { on ->
@@ -541,19 +526,19 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
             Text("start ", color = Color(t.text)); Text("-", color = Color(t.accent), fontSize = 18.sp, modifier = Modifier.clickable { qs = (qs + 23) % 24; store.quietStart = qs }.padding(5.dp)); Text(String.format(java.util.Locale.US, "%02d:00", qs), color = Color(t.text)); Text("+", color = Color(t.accent), fontSize = 18.sp, modifier = Modifier.clickable { qs = (qs + 1) % 24; store.quietStart = qs }.padding(5.dp))
             Text("  end ", color = Color(t.text)); Text("-", color = Color(t.accent), fontSize = 18.sp, modifier = Modifier.clickable { qe = (qe + 23) % 24; store.quietEnd = qe }.padding(5.dp)); Text(String.format(java.util.Locale.US, "%02d:00", qe), color = Color(t.text)); Text("+", color = Color(t.accent), fontSize = 18.sp, modifier = Modifier.clickable { qe = (qe + 1) % 24; store.quietEnd = qe }.padding(5.dp))
         }
-        row("Backup: copy state to clipboard") {
+        Row2("Backup: copy state to clipboard") {
             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("nova backup", store.exportJson()))
             status = "backup copied (also kept in app-private .nova/state.json)"
         }
-        row("Restore from clipboard") {
+        Row2("Restore from clipboard") {
             try {
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val txt = cm.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
                 store.importJson(txt); status = "restored"
             } catch (e: Exception) { status = "restore failed: " + (e.message ?: "bad json") }
         }
-        row("Test server") {
+        Row2("Test server") {
             scope.launch {
                 status = "checking\u2026"
                 status = try {
