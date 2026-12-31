@@ -304,7 +304,7 @@ fun PermissionsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onChanged:
         for (k in keys) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                 Text(Commands.abilityLabel(k), color = Color(t.text), fontSize = 13.sp, modifier = Modifier.weight(1f))
-                Switch(checked = store.permit(k), onCheckedChange = { store.setPermit(k, it); tick++; onChanged() })
+                Switch(checked = remember(tick) { store.permit(k) }, onCheckedChange = { store.setPermit(k, it); tick++; onChanged() })
             }
         }
         TextButton(onClick = { try { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) { } }) { Text("open accessibility settings (screen control)", color = Color(t.accent2)) }
@@ -318,7 +318,6 @@ fun ConnectorsScreen(store: Store, t: NovaTheme, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf(store.ghToken) }
     var status by remember { mutableStateOf("") }
-    Cart(): Unit = Unit
     fun openUrl(u: String) { try { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) } catch (e: Exception) { } }
     Column(modifier = Modifier.fillMaxSize().background(Color(t.bg)).systemBarsPadding().padding(10.dp).verticalScroll(rememberScrollState())) {
         BackBar("connectors", t, onBack)
