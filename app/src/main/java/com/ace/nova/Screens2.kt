@@ -80,7 +80,7 @@ fun MemoryScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onChanged: () -
             status = "saving\u2026"
             try {
                 withContext(Dispatchers.IO) { Api.call("profile_save", JSONObject().put("account_id", store.accountId).put("facts", JSONArray(facts)).put("persona", persona).put("instructions", instr)) }
-                status = "saved (shared with both apps and all your devices)"; onChanged()
+                status = "saved (this app only)"; onChanged()
             } catch (e: Exception) { status = "saved locally; server: " + (e.message ?: "") }
         }
     }
@@ -585,7 +585,10 @@ fun AccountsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onChanged: ()
     }
     Column(modifier = Modifier.fillMaxSize().background(Color(t.bg)).systemBarsPadding().padding(10.dp).verticalScroll(rememberScrollState())) {
         BackBar("accounts", t, onBack)
-        Text("accounts on this device (each has its own memory and chats)", color = Color(t.accent2), fontSize = 12.sp)
+        if (store.prefs.getBoolean("is_owner", false) || store.prefs.getBoolean("is_dev", false)) {
+            Text("role: " + (if (store.prefs.getBoolean("is_owner", false)) "owner" else "dev") + " (owner = full control, dev = owner + debug; send /whoami in chat to check)", color = Color(t.accent), fontSize = 12.sp)
+        }
+        Text("accounts on this device (each has its own memory and chats, this app only)", color = Color(t.accent2), fontSize = 12.sp)
         for (a in accounts()) {
             Text((if (a.first == store.accountId) "\u2713 " else "  ") + a.second + (if (a.third.isNotBlank()) "  <" + a.third + ">" else ""), color = if (a.first == store.accountId) Color(t.accent) else Color(t.text), fontSize = 13.sp, modifier = Modifier.fillMaxWidth().clickable { switchTo(a.first, a.second) }.padding(vertical = 3.dp))
         }

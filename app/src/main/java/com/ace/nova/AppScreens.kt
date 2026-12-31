@@ -115,6 +115,8 @@ fun AppRoot(activity: MainActivity, store: Store, tts: TtsManager) {
                     "terminal" -> TerminalScreen(store, t, { scr = "settings" })
                     "screencontrol" -> ScreenControlScreen(store, t, { scr = "settings" })
                     "accounts" -> AccountsScreen(store, t, { scr = "settings" }, { bump(); scr = "chat" })
+                    "model" -> ModelConfigScreen(store, t, { scr = "settings" }, bump)
+                    "debug" -> DebugScreen(store, t, { scr = "settings" })
                     else -> key(store.accountId, tick) { ChatScreen(activity, store, tts, t, bump) { scr = it } }
                 }
             }
@@ -134,6 +136,9 @@ fun describeAction(act: JSONObject): String {
         "screen_type" -> "type \"" + act.optString("text", "") + "\" on screen"
         "screen_back" -> "press back"
         "screen_home" -> "go to the home screen"
+        "screen_scroll" -> "scroll " + act.optString("direction", "down")
+        "screen_screenshot" -> "take a screenshot"
+        "ui_flow" -> "run " + (act.optJSONArray("steps")?.length() ?: 0) + " screen steps"
         "mint" -> "run in Linux Mint: " + act.optString("command", "")
         "image" -> "generate an image: " + act.optString("prompt", "")
         else -> "do " + act.optString("type")
@@ -158,16 +163,36 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
     var web by remember { mutableStateOf(store.web) }
     val voice = remember { VoiceInput(ctx) }
     val listState = rememberLazyListState()
+    var roleLabel by remember { mutableStateOf(store.prefs.getString("role_label", if (IS_NOVEX) "novex" else "nova") ?: "user") }
+    var lastModel by remember { mutableStateOf("") }
+    var lastViaHeavy by remember { mutableStateOf(false) }
 
     fun addMsg(m: ChatMsg) { messages.add(m) }
 
+    // every executed device/phone/cloud action is logged: locally (ring buffer of 40) and on the server action_log
+    fun logAction(type: String, detail: String, ok: Boolean) {
+        try {
+            val arr = JSONArray(store.prefs.getString("action_log", "[]") ?: "[]")
+            val next = JSONArray()
+            next.put(JSONObject().put("t", System.currentTimeMillis()).put("type", type).put("detail", detail.take(160)).put("ok", ok).put("model", lastModel))
+            for (i in 0 until Math.min(arr.length(), 40)) next.put(arr.get(i))
+            store.prefs.edit().putString("action_log", next.toString()).apply()
+        } catch (e: Exception) { }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { Api.call("action_log", JSONObject().put("account_id", store.accountId).put("act", type).put("detail", detail.take(300)).put("ok", ok).put("model", lastModel)) }
+            } catch (e: Exception) { }
+        }
+    }
+
     fun executeAction(act: JSONObject) {
         val type = act.optString("type")
-        if (type == "mint") { runMintCmd(ctx, store, scope, messages, act.optString("command", "")); return }
+        if (type == "mint") { logAction("mint", act.optString("command", ""), true); runMintCmd(ctx, store, scope, messages, act.optString("command", "")); return }
         if (type == "image") {
             scope.launch {
                 try {
                     val r = withContext(Dispatchers.IO) { Api.call("image", JSONObject().put("prompt", act.optString("prompt"))) }
+                    logAction("image", act.optString("prompt"), true)
                     addMsg(ChatMsg("assistant", "here's your image", "image", emptyList(), listOf(r.optString("image_url"))))
                 } catch (e: Exception) { addMsg(ChatMsg("assistant", "image failed: " + (e.message ?: ""), "error")) }
             }
@@ -175,6 +200,7 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
         }
         scope.launch {
             val res = withContext(Dispatchers.IO) { DeviceActions.execute(ctx, store, act) }
+            logAction(type, res, !res.startsWith("failed"))
             addMsg(ChatMsg("assistant", res, "device"))
             try {
                 if (type == "note") withContext(Dispatchers.IO) { Api.call("notes_add", JSONObject().put("account_id", store.accountId).put("text", act.optString("text")).put("kind", "note")) }
@@ -187,12 +213,14 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
         }
     }
 
-    fun requestAction(ability: String, act: JSONObject) {
+    fun requestAction(ability: String, act: JSONObject, fromModel: Boolean) {
         if (!store.permit(ability)) {
             addMsg(ChatMsg("assistant", Commands.abilityLabel(ability) + " is turned off in your permissions checklist. Turn it on in Settings > Permissions and ask again.", "device"))
             return
         }
-        if (store.autoAllowed(ability) || act.optString("type") == "note") { executeAction(act); return }
+        // "always allow" only skips the confirm for direct commands and for a heavy model's structured action, never for the own model
+        val auto = store.autoAllowed(ability) && (!fromModel || lastViaHeavy)
+        if (auto || act.optString("type") == "note") { executeAction(act); return }
         pending = Triple(ability, "Want me to " + describeAction(act) + "?", act)
     }
 
@@ -205,7 +233,7 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
         busy = true
         scope.launch {
             val cmd = Commands.parse(text)
-            if (cmd != null) { requestAction(cmd.first, cmd.second); busy = false; return@launch }
+            if (cmd != null) { requestAction(cmd.first, cmd.second, false); busy = false; return@launch }
             try {
                 val body = JSONObject().put("account_id", store.accountId).put("message", text).put("coding", coding).put("web", web && store.permit("web")).put("local_time", Api.nowIso())
                 if (sessionId.isNotBlank()) body.put("session_id", sessionId)
@@ -231,12 +259,20 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
                 val ia = r.optJSONArray("images")
                 if (ia != null) for (i in 0 until ia.length()) imgs.add(ia.optString(i))
                 val note = r.optString("note", "")
+                val via = r.optString("via", "")
+                val ownLabel = if (IS_NOVEX) "novex-v0" else "nova-v1"
+                lastModel = model
+                lastViaHeavy = via == "heavy" || (model.isNotBlank() && model != ownLabel)
+                store.prefs.edit().putBoolean("is_owner", r.optBoolean("owner", false)).putBoolean("is_dev", r.optBoolean("dev", false)).putString("role_label", r.optString("role", "user")).apply()
+                roleLabel = if (IS_NOVEX) (if (lastViaHeavy) "heavy \u00b7 " + r.optString("role", "user") else "own \u00b7 " + r.optString("role", "user")) else r.optString("role", "user")
+                // action safety, client side: if the reply came from the own model (actions_allowed=false) no action is ever run
+                val actionsAllowed = r.optBoolean("actions_allowed", model != ownLabel) && model != ownLabel
                 val acts = r.optJSONArray("actions")
-                if (acts != null) {
+                if (acts != null && actionsAllowed) {
                     for (i in 0 until acts.length()) {
                         val a = acts.optJSONObject(i) ?: continue
-                        val ability = when (a.optString("type")) { "mint" -> "mint"; "image" -> "images"; "screen_read", "screen_tap_text", "screen_type", "screen_back", "screen_home" -> "screen"; else -> "device" }
-                        requestAction(ability, a)
+                        val ability = when (a.optString("type")) { "mint" -> "mint"; "image" -> "images"; "screen_read", "screen_tap_text", "screen_type", "screen_back", "screen_home", "screen_scroll", "screen_screenshot", "ui_flow" -> "screen"; else -> "device" }
+                        requestAction(ability, a, true)
                     }
                 }
                 addMsg(ChatMsg("assistant", reply, model, srcs, imgs, note))
@@ -358,7 +394,7 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
             Text("\u2630", color = Color(t.accent), fontSize = 22.sp, modifier = Modifier.clickable { fetchSessions(); showSessions = true }.padding(6.dp))
             Column {
                 Text(if (IS_NOVEX) "Novex" else "Nova", color = Color(t.accent), fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Text(if (IS_NOVEX) "own + heavy" else "nova-v0", color = Color(t.accent2), fontSize = 10.sp)
+                Text(roleLabel, color = Color(t.accent2), fontSize = 10.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("code", color = if (coding) Color(t.accent) else Color(t.text).copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.clickable { coding = !coding; store.coding = coding }.padding(5.dp))
@@ -662,6 +698,8 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         Row2("Browser (in-app, readable)") { onNavigate("browser") }
         Row2("Linux Mint terminal (cloud)") { onNavigate("terminal") }
         Row2("Screen control panel") { onNavigate("screencontrol") }
+        Row2("Model & fallback (own model, heavy chain)") { onNavigate("model") }
+        if (store.prefs.getBoolean("is_dev", false)) Row2("Debug (server state, logs, action log)") { onNavigate("debug") }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Text("Wake word \"" + wakeWords().first() + "\"", color = Color(t.text), modifier = Modifier.weight(1f))
             Switch(checked = wake, onCheckedChange = { on ->
@@ -703,7 +741,7 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         }
         if (status.isNotBlank()) Text(status, color = Color(t.accent2), fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
         Text("About", color = Color(t.accent), fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp))
-        Text(if (IS_NOVEX) "Novex 1.0 (" + BuildConfig.APPLICATION_ID + "). Own from-scratch model + free OpenRouter fallback, vision, images, memory, proactive, Mint cloud shell." else "Nova 1.0 (" + BuildConfig.APPLICATION_ID + "). Own from-scratch model only (nova-v0, 636k params), built by Ace.", color = Color(t.text).copy(alpha = 0.8f), fontSize = 12.sp)
+        Text(if (IS_NOVEX) "Novex 1.2 (" + BuildConfig.APPLICATION_ID + "). Own from-scratch model + free heavy fallback chain (x-ai first for coding/reasoning/phone), vision, images, memory, distillation, Mint cloud shell." else "Nova 1.2 (" + BuildConfig.APPLICATION_ID + "). Own from-scratch model only (nova-v1, ~3.4M params), built by Ace.", color = Color(t.text).copy(alpha = 0.8f), fontSize = 12.sp)
         Text("account: " + store.accountId + " (shared between Nova and Novex)", color = Color(t.text).copy(alpha = 0.6f), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
     }
 }
