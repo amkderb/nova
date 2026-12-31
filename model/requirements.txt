@@ -1,3 +1,4 @@
 # CPU training deps (installed by train.yml)
 torch
 numpy
+# v5 trigger

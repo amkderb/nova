@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       steps_nova:
-        description: Training steps for nova (long run, stops at max_minutes_nova anyway)
+        description: 'Training steps for nova (long run, stops at max_minutes_nova anyway)'
         default: '200000'
       max_minutes_nova:
-        description: Time budget for nova in minutes (no real cap: stops early only at this budget and saves)
+        description: 'Time budget for nova in minutes (no real cap; stops early only at this budget and saves)'
         default: '330'
       steps_novex:
-        description: Training steps for novex
+        description: 'Training steps for novex'
         default: '5000'
       max_minutes_novex:
-        description: Time budget for novex in minutes (hard 15 minute cap)
+        description: 'Time budget for novex in minutes (hard 15 minute cap)'
         default: '15'
   push:
     branches: [main]
