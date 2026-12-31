@@ -22,8 +22,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install torch (CPU)
-        run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Install torch (CPU) and numpy
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy
       - name: Build corpus and train
         run: |
           python model/build_corpus.py
