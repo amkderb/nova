@@ -1,0 +1,47 @@
+name: Train Nova model
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: Training steps
+        default: '1500'
+  push:
+    paths:
+      - 'model/**'
+
+permissions:
+  contents: write
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install torch (CPU)
+        run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Build corpus and train
+        run: |
+          python model/build_corpus.py
+          python model/train.py --steps ${{ github.event.inputs.steps || 1500 }} --out model/out
+      - name: Publish model files to release model-latest
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: model-latest
+          name: Nova model (latest)
+          body: 'From-scratch Nova v0 model: tokenizer.json, weights.bin, config.json, model_card.json. Fetched live by the nova-chat and novex-chat Edge Functions.'
+          files: |
+            model/out/tokenizer.json
+            model/out/weights.bin
+            model/out/config.json
+            model/out/model_card.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-model
+          path: model/out/
