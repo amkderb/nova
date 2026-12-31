@@ -54,12 +54,30 @@ jobs:
               j = json.load(open("/tmp/distill.json", encoding="utf-8"))
               c = (j.get("corpus") or "").strip()
               if c:
-                  open(f"model/distill_{ed}.txt", "w", encoding="utf-8").write(c + "\n")
+                  open("model/distill_shared.txt", "w", encoding="utf-8").write(c + "\n")
                   print(ed, "distill pairs fetched:", j.get("pairs", 0))
               else:
                   print(ed, "no distill pairs yet:", str(j)[:160])
           except Exception as e:
               print("distill fetch skipped:", e)
+          PY
+          curl -sS -m 90 -X POST "https://wwomsattpwhyddvweutj.supabase.co/functions/v1/${{ matrix.edition }}-chat" \
+            -H "apikey: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ" \
+            -H "Content-Type: application/json" \
+            -d '{"action":"vocab_export"}' -o /tmp/vocab.json || true
+          python3 - <<'PY'
+          import json
+          try:
+              j = json.load(open("/tmp/vocab.json", encoding="utf-8"))
+              ws = j.get("words") or []
+              if ws:
+                  open("model/learned_words.txt", "w", encoding="utf-8").write("\n".join(ws) + "\n")
+                  print("learned words fetched:", len(ws))
+              else:
+                  print("no learned words yet:", str(j)[:160])
+          except Exception as e:
+              print("vocab fetch skipped:", e)
           PY
       - name: Build corpora
         run: python model/build_corpus.py
