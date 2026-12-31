@@ -10,11 +10,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
@@ -53,7 +55,7 @@ fun colorSchemeFor(t: NovaTheme) = darkColorScheme(
 
 data class SourceLink(val title: String, val url: String)
 
-class ChatMsg(val role: String, val content: String, val model: String = "", val sources: List<SourceLink> = emptyList(), val images: List<String> = emptyList(), val note: String = "")
+class ChatMsg(val role: String, val content: String, val model: String = "", val sources: List<SourceLink> = emptyList(), val images: List<String> = emptyList(), val note: String = "", val links: List<Pair<String, String>> = emptyList())
 
 fun parseSegments(s: String): List<Pair<String?, String>> {
     val out = ArrayList<Pair<String?, String>>()
@@ -95,7 +97,7 @@ fun highlightCode(code: String, t: NovaTheme): AnnotatedString {
 @Composable
 fun CodeBlockView(lang: String, code: String, t: NovaTheme) {
     val ctx = LocalContext.current
-    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).background(Color(t.panel), RoundedCornerShape(8.dp))) {
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).background(Color(t.surface), RoundedCornerShape(10.dp))) {
         Row(modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(lang.ifBlank { "code" }, color = Color(t.accent), fontSize = 11.sp, fontWeight = FontWeight.Bold)
             TextButton(onClick = {
@@ -128,14 +130,26 @@ fun NetImage(url: String, t: NovaTheme) {
 fun MessageBubble(msg: ChatMsg, t: NovaTheme, onOpenUrl: (String) -> Unit) {
     val isUser = msg.role == "user"
     val ctx = LocalContext.current
-    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalAlignment = if (isUser) Alignment.End else Alignment.Start) {
-        Surface(color = if (isUser) Color(t.surface) else Color(t.panel), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth(0.94f)) {
-            Column(modifier = Modifier.padding(10.dp)) {
-                if (!isUser) Text(if (IS_NOVEX) "novex" else "nova", color = Color(t.accent), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    if (isUser) {
+        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.End) {
+            Surface(color = Color(t.accent).copy(alpha = 0.22f), shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 4.dp, bottomStart = 18.dp)) {
+                Text(msg.content, color = Color(t.text), fontSize = 15.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+            }
+        }
+        return
+    }
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.Start, verticalAlignment = Alignment.Top) {
+        Surface(color = Color(t.accent), shape = RoundedCornerShape(50), modifier = Modifier.padding(top = 2.dp).size(26.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(if (IS_NOVEX) "X" else "N", color = Color(t.bg), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+        }
+        Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 for (seg in parseSegments(msg.content)) {
                     val lang = seg.first
                     if (lang == null) {
-                        if (seg.second.isNotBlank()) Text(seg.second.trim(), color = Color(t.text), fontSize = 15.sp, modifier = Modifier.padding(vertical = 2.dp))
+                        if (seg.second.isNotBlank()) Text(seg.second.trim(), color = Color(t.text), fontSize = 15.sp, lineHeight = 21.sp, modifier = Modifier.padding(vertical = 2.dp))
                     } else CodeBlockView(lang, seg.second, t)
                 }
                 if (msg.note.isNotBlank()) Text(msg.note, color = Color(t.accent2), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
@@ -144,17 +158,19 @@ fun MessageBubble(msg: ChatMsg, t: NovaTheme, onOpenUrl: (String) -> Unit) {
                     Text("sources", color = Color(t.accent2), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
                     for (s in msg.sources) Text("[" + s.title.take(80) + "]", color = Color(t.accent), fontSize = 12.sp, modifier = Modifier.clickable { onOpenUrl(s.url) })
                 }
-                if (!isUser) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(msg.model, color = Color(t.accent2).copy(alpha = 0.7f), fontSize = 10.sp)
-                        Text("copy", color = Color(t.accent), fontSize = 11.sp, modifier = Modifier.clickable {
-                            try {
-                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("reply", msg.content))
-                                Toast.makeText(ctx, "copied", Toast.LENGTH_SHORT).show()
-                            } catch (e: Exception) { }
-                        })
-                    }
+                if (msg.links.isNotEmpty()) {
+                    Text("files", color = Color(t.accent2), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
+                    for (l in msg.links) Text(l.first, color = Color(t.accent), fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp).clickable { onOpenUrl(l.second) })
+                }
+                Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(msg.model, color = Color(t.accent2).copy(alpha = 0.65f), fontSize = 10.sp)
+                    Text("copy", color = Color(t.accent), fontSize = 11.sp, modifier = Modifier.clickable {
+                        try {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("reply", msg.content))
+                            Toast.makeText(ctx, "copied", Toast.LENGTH_SHORT).show()
+                        } catch (e: Exception) { }
+                    })
                 }
             }
         }
