@@ -1,5 +1,10 @@
-"""Nova v0: a tiny transformer language model trained from scratch on CPU.
-Own tokenizer (tokenizer.py), own transformer, own training loop. PyTorch CPU only."""
+"""Nova / Novex v1: small transformers trained from scratch on CPU.
+Own tokenizer (tokenizer.py), own transformer, own training loop. PyTorch CPU only.
+
+Usage:
+  python model/train.py --edition nova --steps 2400 --out model/out
+  python model/train.py --edition novex --steps 2400 --out model/out_novex
+"""
 import argparse, json, math, os, random, re, struct, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from tokenizer import BPETokenizer, SPECIAL
@@ -30,14 +35,13 @@ class Block(nn.Module):
         self.ln2 = RMSNorm(d)
         self.w1 = nn.Linear(d, d_ff, bias=False)
         self.w2 = nn.Linear(d_ff, d, bias=False)
-    def forward(self, x):
+    def forward(self, x, mask):
         B, T, C = x.shape
         h = self.ln1(x)
         q = self.wq(h).view(B, T, self.n_head, self.hd).transpose(1, 2)
         k = self.wk(h).view(B, T, self.n_head, self.hd).transpose(1, 2)
         v = self.wv(h).view(B, T, self.n_head, self.hd).transpose(1, 2)
         att = (q @ k.transpose(-2, -1)) / math.sqrt(self.hd)
-        mask = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
         att = att.masked_fill(mask, float("-inf"))
         att = F.softmax(att, dim=-1)
         y = (att @ v).transpose(1, 2).contiguous().view(B, T, C)
@@ -57,11 +61,11 @@ class NovaGPT(nn.Module):
     def forward(self, idx):
         B, T = idx.shape
         x = self.wte(idx) + self.wpe(torch.arange(T, device=idx.device))[None, :, :]
+        mask = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
         for b in self.blocks:
-            x = b(x)
+            x = b(x, mask)
         x = self.ln_f(x)
-        logits = x @ self.wte.weight.t()
-        return logits
+        return x @ self.wte.weight.t()
 
     def export_weights(self):
         parts = [self.wte.weight, self.wpe.weight]
@@ -73,28 +77,74 @@ class NovaGPT(nn.Module):
             buf += p.detach().cpu().numpy().astype("<f4").tobytes()
         return bytes(buf)
 
+
+def sample(model, tok, prompt, max_new=72, temperature=0.72, top_k=40, top_p=0.92, rep_penalty=1.22, no_repeat_ngram=3):
+    """Reference decoder mirroring the TypeScript edge runtime."""
+    ctx = model.cfg["ctx"]
+    ids = [tok.user_id] + tok.encode(prompt) + [tok.assistant_id]
+    out = list(ids)
+    gen = []
+    for _ in range(max_new):
+        x = torch.tensor([out[-ctx:]], dtype=torch.long)
+        with torch.no_grad():
+            lg = model(x)[0, -1].clone()
+        # repetition penalty on recent generated tokens
+        for t in set(gen[-64:]):
+            lg[t] = lg[t] / rep_penalty if lg[t] > 0 else lg[t] * rep_penalty
+        # block repeated n-grams
+        if no_repeat_ngram and len(gen) >= no_repeat_ngram - 1:
+            prefix = tuple(gen[-(no_repeat_ngram - 1):]) if no_repeat_ngram > 1 else ()
+            banned = set()
+            for i in range(len(gen) - no_repeat_ngram + 1):
+                if tuple(gen[i:i + no_repeat_ngram - 1]) == prefix:
+                    banned.add(gen[i + no_repeat_ngram - 1])
+            for b in banned:
+                lg[b] = -1e9
+        probs = F.softmax(lg / temperature, dim=-1)
+        topv, topi = torch.topk(probs, min(top_k, probs.numel()))
+        topv = topv / topv.sum()
+        # top-p
+        csum = torch.cumsum(topv, dim=-1)
+        keep = csum <= top_p
+        keep[0] = True
+        topi = topi[keep]; topv = topv[keep]
+        topv = topv / topv.sum()
+        nxt = int(topi[torch.multinomial(topv, 1)].item())
+        if nxt == tok.eos_id or nxt == tok.user_id:
+            break
+        out.append(nxt)
+        gen.append(nxt)
+    return tok.decode(gen)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--corpus", default=os.path.join(os.path.dirname(__file__), "corpus.txt"))
-    ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "out"))
-    ap.add_argument("--vocab", type=int, default=1024)
+    ap.add_argument("--edition", default="nova", choices=["nova", "novex"])
+    ap.add_argument("--corpus", default="")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--vocab", type=int, default=2048)
     ap.add_argument("--ctx", type=int, default=96)
-    ap.add_argument("--d-model", type=int, default=128)
+    ap.add_argument("--d-model", type=int, default=320)
     ap.add_argument("--n-layer", type=int, default=3)
     ap.add_argument("--n-head", type=int, default=4)
-    ap.add_argument("--d-ff", type=int, default=384)
-    ap.add_argument("--steps", type=int, default=800)
+    ap.add_argument("--d-ff", type=int, default=768)
+    ap.add_argument("--steps", type=int, default=5000)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--seed", type=int, default=1337)
-    ap.add_argument("--resume", default="")
+    ap.add_argument("--max-minutes", type=float, default=25.0)
     args = ap.parse_args()
 
+    here = os.path.dirname(__file__)
+    corpus = args.corpus or os.path.join(here, "corpus.txt" if args.edition == "nova" else "corpus_novex.txt")
+    out_dir = args.out or os.path.join(here, "out" if args.edition == "nova" else "out_novex")
+    os.makedirs(out_dir, exist_ok=True)
+    model_name = "nova-v1" if args.edition == "nova" else "novex-v0"
+
     random.seed(args.seed); torch.manual_seed(args.seed)
-    text = open(args.corpus, encoding="utf-8").read()
-    tok_path = os.path.join(args.out, "tokenizer.json")
+    torch.set_num_threads(max(1, os.cpu_count() or 2))
+    text = open(corpus, encoding="utf-8").read()
     docs = [d.strip() for d in text.split(SPECIAL) if d.strip()]
-    # split each doc into User / Nova segments
     doc_segments = []
     all_text_lines = []
     for d in docs:
@@ -110,17 +160,16 @@ def main():
                 all_text_lines.append(content.replace("\n", " "))
         if segs:
             doc_segments.append(segs)
-    if not os.path.exists(tok_path) or True:
-        tok = BPETokenizer.train("\n".join(all_text_lines), vocab_size=args.vocab)
-    print(f"tokenizer: vocab {tok.vocab_size}, specials user={tok.user_id} nova={tok.assistant_id} eos={tok.eos_id}")
-    docs = doc_segments
+    t0 = time.time()
+    tok = BPETokenizer.train("\n".join(all_text_lines), vocab_size=args.vocab)
+    print(f"[{model_name}] tokenizer vocab {tok.vocab_size} (+specials) trained in {time.time()-t0:.1f}s", flush=True)
     stream = []
-    for segs in docs:
+    for segs in doc_segments:
         for role, content in segs:
             stream.append(tok.user_id if role == "User" else tok.assistant_id)
             stream += tok.encode(content)
         stream.append(tok.eos_id)
-    print(f"corpus: {len(docs)} docs, {len(stream)} tokens")
+    print(f"[{model_name}] corpus: {len(doc_segments)} docs, {len(stream)} tokens", flush=True)
     vocab_total = tok.vocab_size + 3
     data = torch.tensor(stream, dtype=torch.long)
     ctx = args.ctx
@@ -129,16 +178,23 @@ def main():
 
     model = NovaGPT(vocab_total, ctx, args.d_model, args.n_layer, args.n_head, args.d_ff)
     nparams = sum(p.numel() for p in model.parameters())
-    print(f"model: {nparams:,} params")
+    print(f"[{model_name}] model: {nparams:,} params, d_model={args.d_model} layers={args.n_layer} ctx={ctx}", flush=True)
 
     model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / max(1, args.steps // 10)) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / args.steps))))
-    # held-out sanity slice at end of stream
-    train_len = int(len(data) * 0.95)
+    warm = max(1, args.steps // 10)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warm) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / args.steps))))
+    train_len = int(len(data) * 0.97)
+    val_len = len(data) - train_len
     t0 = time.time()
+    deadline = t0 + args.max_minutes * 60
+    steps_done = 0
+    loss_val = 0.0
     for step in range(1, args.steps + 1):
-        idxs = [random.randint(0, train_len - ctx - 1) for _ in range(args.batch)]
+        if time.time() > deadline and step > 20:
+            print(f"[{model_name}] time budget reached at step {step-1}/{args.steps}, saving", flush=True)
+            break
+        idxs = [random.randint(0, max(0, train_len - ctx - 1)) for _ in range(args.batch)]
         x = torch.stack([data[i:i + ctx] for i in idxs])
         y = torch.stack([data[i + 1:i + ctx + 1] for i in idxs])
         logits = model(x)
@@ -147,42 +203,51 @@ def main():
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step(); sched.step()
-        if step % max(1, args.steps // 10) == 0 or step == 1:
-            print(f"step {step}/{args.steps} loss {loss.item():.3f} lr {sched.get_last_lr()[0]:.4f} elapsed {time.time()-t0:.1f}s", flush=True)
+        steps_done = step
+        loss_val = float(loss.item())
+        if step % max(1, args.steps // 12) == 0 or step == 1:
+            print(f"[{model_name}] step {step}/{args.steps} loss {loss_val:.3f} lr {sched.get_last_lr()[0]:.4f} elapsed {time.time()-t0:.1f}s", flush=True)
 
-    os.makedirs(args.out, exist_ok=True)
-    tok.save(os.path.join(args.out, "tokenizer.json"))
-    with open(os.path.join(args.out, "config.json"), "w") as f:
+    # held-out loss (last 3% of the stream)
+    model.eval()
+    val_losses = []
+    with torch.no_grad():
+        for i in range(0, max(0, val_len - ctx - 1), ctx):
+            i0 = train_len + i
+            x = data[i0:i0 + ctx][None, :]
+            y = data[i0 + 1:i0 + ctx + 1][None, :]
+            if y.shape[1] < 2:
+                break
+            lg = model(x)
+            val_losses.append(float(F.cross_entropy(lg.view(-1, vocab_total), y.view(-1)).item()))
+    eval_loss = sum(val_losses) / len(val_losses) if val_losses else float("nan")
+    print(f"[{model_name}] eval loss {eval_loss:.3f}", flush=True)
+
+    tok.save(os.path.join(out_dir, "tokenizer.json"))
+    with open(os.path.join(out_dir, "config.json"), "w") as f:
         json.dump(model.cfg, f, separators=(",", ":"))
     w = model.export_weights()
     cfg_bytes = json.dumps(model.cfg, separators=(",", ":")).encode()
-    with open(os.path.join(args.out, "weights.bin"), "wb") as f:
+    with open(os.path.join(out_dir, "weights.bin"), "wb") as f:
         f.write(b"NOVA0001")
         f.write(struct.pack("<I", len(cfg_bytes)))
         f.write(cfg_bytes)
         f.write(w)
-    print(f"exported: {len(w):,} weight bytes, total weights.bin {8+4+len(cfg_bytes)+len(w):,} bytes, params {nparams:,}")
-    with open(os.path.join(args.out, "model_card.json"), "w") as f:
-        json.dump({"name": "nova-v0", "config": model.cfg, "params": nparams, "steps": args.steps, "batch": args.batch, "corpus_docs": len(docs), "corpus_tokens": len(stream), "final_loss": float(loss.item())}, f, indent=2)
+    print(f"[{model_name}] exported {len(w):,} weight bytes, params {nparams:,}", flush=True)
+    with open(os.path.join(out_dir, "model_card.json"), "w") as f:
+        json.dump({
+            "name": model_name, "edition": args.edition, "config": model.cfg, "params": nparams,
+            "steps": steps_done, "batch": args.batch, "corpus_docs": len(doc_segments),
+            "corpus_tokens": len(stream), "final_loss": loss_val, "eval_loss": eval_loss,
+            "tokenizer": "byte-level BPE, vocab " + str(tok.vocab_size),
+        }, f, indent=2)
 
-    # sample generations
-    model.eval()
-    prompts = ["hi", "who are you", "what is a variable", "set an alarm for 7:30", "tell me a joke"]
-    with torch.no_grad():
-        for p in prompts:
-            ids = [tok.user_id] + tok.encode(p) + [tok.assistant_id]
-            out = list(ids)
-            for _ in range(64):
-                x = torch.tensor([out[-ctx:]], dtype=torch.long)
-                lg = model(x)[0, -1] / 0.7
-                topv, topi = torch.topk(lg, 40)
-                probs = F.softmax(topv, dim=-1)
-                nxt = int(topi[torch.multinomial(probs, 1)].item())
-                if nxt == tok.eos_id: break
-                out.append(nxt)
-            print("PROMPT:", repr(p))
-            print("  OUT:", repr(tok.decode(out[len(ids):])))
-            print("  FULL:", repr(tok.decode(out)))
+    prompts = ["hi", "who are you", "what is a variable", "set an alarm for 7:30", "tell me a joke",
+               "how do i make a function in python", "what is photosynthesis", "what is 7 + 8"]
+    for p in prompts:
+        print("PROMPT:", repr(p), flush=True)
+        print("  OUT:", repr(sample(model, tok, p)), flush=True)
+
 
 if __name__ == "__main__":
     main()

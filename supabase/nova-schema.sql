@@ -224,3 +224,26 @@ alter table public.nova_distill enable row level security;
 alter table public.novex_distill enable row level security;
 alter table public.nova_action_log enable row level security;
 alter table public.novex_action_log enable row level security;
+
+-- ---------- Shared learning (v6): teacher pairs + harvested vocabulary, shared by ALL accounts and BOTH apps ----------
+-- Novex's heavy-model answers are teacher pairs for Nova's training (teacher-student loop); Nova and Novex share one vocabulary.
+create table if not exists public.shared_distill (
+  id bigserial primary key,
+  edition text not null default '',
+  account_id text not null default '',
+  prompt text not null,
+  reply text not null,
+  own_reply text not null default '',
+  model text not null default '',
+  source text not null default 'heavy',
+  created_at timestamptz not null default now()
+);
+create index if not exists shared_distill_created_idx on public.shared_distill(created_at);
+create table if not exists public.shared_vocab (
+  word text primary key,
+  hits integer not null default 1,
+  learned_from text not null default '',
+  updated_at timestamptz not null default now()
+);
+alter table public.shared_distill enable row level security;
+alter table public.shared_vocab enable row level security;

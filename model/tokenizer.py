@@ -19,39 +19,42 @@ class BPETokenizer:
             self.table.append(self.table[a] + self.table[b])
 
     @classmethod
-    def train(cls, text, vocab_size=1024, min_freq=2):
+    def train(cls, text, vocab_size=2048, min_freq=2):
+        """Word-frequency byte-level BPE: merges are learned inside whitespace chunks
+        (" word") weighted by frequency, so training is fast even on large corpora.
+        Encoding uses the same merge ranks over raw bytes, which yields the same result
+        because no merge ever crosses a chunk boundary."""
+        import re
+        from collections import Counter
         assert vocab_size > 256
-        # work on each line as a chunk (no merges across lines)
-        chunks = [list(s.encode("utf-8")) for s in text.split("\n") if s]
-        # replace special with its own bytes? Corpus sets EOS separately; remove it here
+        chunks = re.findall(r" ?[^\s]+", text)
+        freq = Counter(chunks)
+        words = [[list(c.encode("utf-8")), f] for c, f in freq.items()]
         merges = []
-        while len(merges) < vocab_size - 256:
-            counts = {}
-            for ch in chunks:
-                for i in range(len(ch) - 1):
-                    p = (ch[i], ch[i + 1])
-                    counts[p] = counts.get(p, 0) + 1
+        while 256 + len(merges) < vocab_size:
+            counts = Counter()
+            for ids, f in words:
+                for i in range(len(ids) - 1):
+                    counts[(ids[i], ids[i + 1])] += f
             if not counts:
                 break
-            best = max(counts.items(), key=lambda kv: (kv[1], -kv[0][0], -kv[0][1]))
-            if best[1] < min_freq:
+            pair, c = max(counts.items(), key=lambda kv: (kv[1], -kv[0][0], -kv[0][1]))
+            if c < min_freq:
                 break
-            pair = best[0]
             new_id = 256 + len(merges)
             merges.append(pair)
-            new_chunks = []
-            for ch in chunks:
+            for w in words:
+                ids = w[0]
                 out = []
                 i = 0
-                while i < len(ch):
-                    if i < len(ch) - 1 and ch[i] == pair[0] and ch[i + 1] == pair[1]:
+                while i < len(ids):
+                    if i < len(ids) - 1 and ids[i] == pair[0] and ids[i + 1] == pair[1]:
                         out.append(new_id)
                         i += 2
                     else:
-                        out.append(ch[i])
+                        out.append(ids[i])
                         i += 1
-                new_chunks.append(out)
-            chunks = new_chunks
+                w[0] = out
         return cls(merges=merges, vocab_size=256 + len(merges))
 
     def encode(self, text, add_eos=False, max_len=None):
