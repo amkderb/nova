@@ -11,9 +11,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -91,6 +96,20 @@ class MainActivity : ComponentActivity() {
 
 data class Attachment(val kind: String, val name: String, val mime: String, val text: String = "", val b64: String = "")
 
+data class ChatSession(val id: String, val title: String, val updatedAt: String)
+
+fun chatDayLabel(iso: String): String {
+    return try {
+        val d = java.time.OffsetDateTime.parse(iso).toLocalDate()
+        val today = java.time.LocalDate.now()
+        when {
+            d == today -> "Today"
+            d == today.minusDays(1) -> "Yesterday"
+            else -> "Earlier"
+        }
+    } catch (e: Exception) { "Earlier" }
+}
+
 @Composable
 fun AppRoot(activity: MainActivity, store: Store, tts: TtsManager) {
     var tick by remember { mutableIntStateOf(0) }
@@ -155,8 +174,11 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
     var busy by remember { mutableStateOf(false) }
     var listening by remember { mutableStateOf(false) }
     var partial by remember { mutableStateOf("") }
-    var showSessions by remember { mutableStateOf(false) }
-    var sessions by remember { mutableStateOf(listOf<Pair<String, String>>()) }
+    var drawerOpen by remember { mutableStateOf(false) }
+    var sessions by remember { mutableStateOf(listOf<ChatSession>()) }
+    var renameTarget by remember { mutableStateOf<ChatSession?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var showAttach by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<Triple<String, String, JSONObject>?>(null) }
     var attach by remember { mutableStateOf(listOf<Attachment>()) }
     var coding by remember { mutableStateOf(store.coding) }
@@ -334,16 +356,16 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
             try {
                 val r = withContext(Dispatchers.IO) { Api.call("sessions_list", JSONObject().put("account_id", store.accountId)) }
                 val arr = r.optJSONArray("sessions") ?: JSONArray()
-                val out = ArrayList<Pair<String, String>>()
+                val out = ArrayList<ChatSession>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val upd = o.optString("updated_at", "").take(16).replace("T", " ")
-                    out.add(Pair(o.optString("id"), o.optString("title", "chat") + "  \u00b7  " + upd))
+                    out.add(ChatSession(o.optString("id"), o.optString("title", "New chat"), o.optString("updated_at", "")))
                 }
                 sessions = out
             } catch (e: Exception) { sessions = listOf() }
         }
     }
+    fun startNewChat() { messages.clear(); sessionId = ""; store.lastSession = ""; drawerOpen = false }
 
     LaunchedEffect(Unit) {
         try {
@@ -398,80 +420,145 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
     LaunchedEffect(messages.size, busy) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1) }
     fun openUrl(u: String) { try { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) } catch (e: Exception) { } }
 
-    Column(modifier = Modifier.fillMaxSize().background(Color(t.bg)).systemBarsPadding().imePadding().padding(6.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("\u2630", color = Color(t.accent), fontSize = 22.sp, modifier = Modifier.clickable { fetchSessions(); showSessions = true }.padding(6.dp))
-            Column {
-                Text(if (IS_NOVEX) "Novex" else "Nova", color = Color(t.accent), fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Text(roleLabel, color = Color(t.accent2), fontSize = 10.sp)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("code", color = if (coding) Color(t.accent) else Color(t.text).copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.clickable { coding = !coding; store.coding = coding }.padding(5.dp))
-                Text("web", color = if (web) Color(t.accent) else Color(t.text).copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.clickable { web = !web; store.web = web }.padding(5.dp))
-                Text("+", color = Color(t.accent), fontSize = 20.sp, modifier = Modifier.clickable { messages.clear(); sessionId = ""; store.lastSession = "" }.padding(5.dp))
-                Text("\u2699", color = Color(t.accent), fontSize = 18.sp, modifier = Modifier.clickable { onNavigate("settings") }.padding(5.dp))
-            }
-        }
-        LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
-            items(messages) { m -> MessageBubble(m, t) { openUrl(it) } }
-            if (listening) item { Text("listening\u2026 " + partial, color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.padding(8.dp)) }
-            if (busy) item { Text("thinking\u2026", color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.padding(8.dp)) }
-            if (connectPrompt.isNotBlank()) item {
-                val k = connectPrompt
-                Column(modifier = Modifier.padding(8.dp)) {
-                    Button(onClick = { ConnectorGate.focus = k; connectPrompt = ""; onNavigate("connectors") }) { Text("Connect " + Connectors.label(k), color = Color(t.bg)) }
+    Box(modifier = Modifier.fillMaxSize().background(Color(t.bg))) {
+        Column(modifier = Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+            // ---- clean top bar: menu, app name + model/tier label, mode toggles ----
+            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("\u2630", color = Color(t.accent), fontSize = 22.sp, modifier = Modifier.clickable { fetchSessions(); drawerOpen = true }.padding(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(if (IS_NOVEX) "Novex" else "Nova", color = Color(t.text), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    Text(
+                        (if (BuildConfig.MODEL_TIER.isNotBlank()) BuildConfig.MODEL_TIER + " \u00b7 " else "") + (if (lastModel.isNotBlank()) lastModel else roleLabel),
+                        color = Color(t.accent2), fontSize = 11.sp, maxLines = 1
+                    )
                 }
+                Text("code", color = if (coding) Color(t.accent) else Color(t.text).copy(alpha = 0.55f), fontSize = 12.sp, modifier = Modifier.clickable { coding = !coding; store.coding = coding }.padding(5.dp))
+                Text("web", color = if (web) Color(t.accent) else Color(t.text).copy(alpha = 0.55f), fontSize = 12.sp, modifier = Modifier.clickable { web = !web; store.web = web }.padding(5.dp))
             }
-        }
-        if (attach.isNotEmpty()) {
-            Row(modifier = Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (a in attach) Text("[" + a.kind + " " + a.name.take(18) + "]", color = Color(t.accent2), fontSize = 11.sp)
-                Text("clear", color = Color(t.accent), fontSize = 11.sp, modifier = Modifier.clickable { attach = listOf() })
-            }
-        }
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (IS_NOVEX) {
-                Text("img", color = Color(t.accent2), fontSize = 12.sp, modifier = Modifier.clickable { imgPicker.launch("image/*") }.padding(4.dp))
-                Text("doc", color = Color(t.accent2), fontSize = 12.sp, modifier = Modifier.clickable { docPicker.launch("text/*") }.padding(4.dp))
-            }
-            OutlinedTextField(
-                value = if (listening && partial.isNotBlank()) partial else input,
-                onValueChange = { input = it },
-                modifier = Modifier.weight(1f),
-                maxLines = 4,
-                placeholder = { Text("ask " + (if (IS_NOVEX) "novex" else "nova") + "\u2026", color = Color(t.text).copy(alpha = 0.4f)) },
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Color(t.accent), unfocusedBorderColor = Color(t.accent).copy(alpha = 0.35f),
-                    cursorColor = Color(t.accent), focusedTextColor = Color(t.text), unfocusedTextColor = Color(t.text)
-                )
-            )
-            Text(if (listening) "\u25A0" else "\uD83C\uDFA4", fontSize = 20.sp, modifier = Modifier.clickable {
-                if (!store.permit("voice")) addMsg(ChatMsg("assistant", "Microphone & voice is off in your permissions checklist.", "device"))
-                else if (listening) stopListening()
-                else if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) audioPerm.launch(android.Manifest.permission.RECORD_AUDIO)
-                else startListening(true)
-            }.padding(6.dp))
-            Text("\u27A4", color = Color(t.accent), fontSize = 22.sp, modifier = Modifier.clickable { sendMessage(input) }.padding(6.dp))
-        }
-    }
-
-    if (showSessions) {
-        AlertDialog(onDismissRequest = { showSessions = false }, title = { Text("chats", color = Color(t.accent)) }, text = {
-            Column {
-                Text("+ new chat", color = Color(t.accent), fontWeight = FontWeight.Bold, modifier = Modifier.clickable { messages.clear(); sessionId = ""; store.lastSession = ""; showSessions = false }.padding(6.dp))
-                LazyColumn(modifier = Modifier.fillMaxWidth().padding(4.dp)) {
-                    items(sessions) { s ->
-                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(s.second.take(54), color = Color(t.text), fontSize = 13.sp, modifier = Modifier.weight(1f).clickable { loadSession(s.first); showSessions = false })
-                            Text("x", color = Color(t.accent2), fontSize = 14.sp, modifier = Modifier.clickable {
-                                scope.launch { try { withContext(Dispatchers.IO) { Api.call("session_delete", JSONObject().put("session_id", s.first).put("account_id", store.accountId)) } } catch (e: Exception) { } }
-                                sessions = sessions.filter { it.first != s.first }
-                            }.padding(6.dp))
-                        }
+            // ---- chat bubbles ----
+            LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)) {
+                if (messages.isEmpty()) item {
+                    Column(modifier = Modifier.fillMaxWidth().padding(top = 70.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(if (IS_NOVEX) "Novex" else "Nova", color = Color(t.accent), fontWeight = FontWeight.Bold, fontSize = 26.sp)
+                        Text("ask me anything", color = Color(t.text).copy(alpha = 0.5f), fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+                    }
+                }
+                items(messages) { m -> MessageBubble(m, t) { openUrl(it) } }
+                if (listening) item { Text("listening\u2026 " + partial, color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.padding(8.dp)) }
+                if (busy) item { Text("thinking\u2026", color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.padding(8.dp)) }
+                if (connectPrompt.isNotBlank()) item {
+                    val k = connectPrompt
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Button(onClick = { ConnectorGate.focus = k; connectPrompt = ""; onNavigate("connectors") }) { Text("Connect " + Connectors.label(k), color = Color(t.bg)) }
                     }
                 }
             }
-        }, confirmButton = { TextButton(onClick = { showSessions = false }) { Text("close", color = Color(t.accent)) } })
+            if (attach.isNotEmpty()) {
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (a in attach) Text("[" + a.kind + " " + a.name.take(18) + "]", color = Color(t.accent2), fontSize = 11.sp)
+                    Text("clear", color = Color(t.accent), fontSize = 11.sp, modifier = Modifier.clickable { attach = listOf() })
+                }
+            }
+            // ---- input bar: attach / type / voice / send ----
+            Surface(color = Color(t.panel), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 6.dp)) {
+                Row(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 6.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.Bottom) {
+                    if (IS_NOVEX) {
+                        Text("\uD83D\uDCCE", color = Color(t.accent2), fontSize = 18.sp, modifier = Modifier.clickable { showAttach = true }.padding(8.dp))
+                    }
+                    OutlinedTextField(
+                        value = if (listening && partial.isNotBlank()) partial else input,
+                        onValueChange = { input = it },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 4,
+                        placeholder = { Text("Message " + (if (IS_NOVEX) "Novex" else "Nova") + "\u2026", color = Color(t.text).copy(alpha = 0.4f)) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent,
+                            focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                            cursorColor = Color(t.accent), focusedTextColor = Color(t.text), unfocusedTextColor = Color(t.text)
+                        )
+                    )
+                    Text(if (listening) "\u25A0" else "\uD83C\uDFA4", fontSize = 18.sp, color = Color(t.accent2), modifier = Modifier.clickable {
+                        if (!store.permit("voice")) addMsg(ChatMsg("assistant", "Microphone & voice is off in your permissions checklist.", "device"))
+                        else if (listening) stopListening()
+                        else if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) audioPerm.launch(android.Manifest.permission.RECORD_AUDIO)
+                        else startListening(true)
+                    }.padding(8.dp))
+                    Surface(color = Color(t.accent), shape = RoundedCornerShape(50), modifier = Modifier.padding(bottom = 3.dp).clickable { sendMessage(input) }) {
+                        Text("\u27A4", color = Color(t.bg), fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp))
+                    }
+                }
+            }
+        }
+
+        // ---- sliding left sidebar (ChatGPT style) ----
+        val drawerX = animateDpAsState(targetValue = if (drawerOpen) 0.dp else (-304).dp, label = "sidebar")
+        if (drawerOpen) {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)).clickable { drawerOpen = false })
+        }
+        Surface(color = Color(t.surface), shadowElevation = 8.dp, modifier = Modifier.width(300.dp).fillMaxHeight().offset(x = drawerX.value)) {
+            Column(modifier = Modifier.fillMaxSize().systemBarsPadding().padding(10.dp)) {
+                Surface(color = Color(t.accent), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().clickable { startNewChat() }) {
+                    Text("+  New chat", color = Color(t.bg), fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(12.dp))
+                }
+                LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth().padding(top = 4.dp)) {
+                    for (group in listOf("Today", "Yesterday", "Earlier")) {
+                        val gs = sessions.filter { chatDayLabel(it.updatedAt) == group }
+                        if (gs.isNotEmpty()) {
+                            item(key = "day_" + group) { Text(group, color = Color(t.accent2), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)) }
+                            items(gs, key = { it.id }) { s ->
+                                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(s.title.ifBlank { "New chat" }.take(48), color = if (s.id == sessionId) Color(t.accent) else Color(t.text), fontSize = 13.sp, maxLines = 1, modifier = Modifier.weight(1f).clickable { loadSession(s.id); drawerOpen = false }.padding(vertical = 7.dp))
+                                    Text("\u270E", color = Color(t.accent2), fontSize = 13.sp, modifier = Modifier.clickable { renameTarget = s; renameText = s.title }.padding(6.dp))
+                                    Text("\u2715", color = Color(t.text).copy(alpha = 0.55f), fontSize = 13.sp, modifier = Modifier.clickable {
+                                        scope.launch { try { withContext(Dispatchers.IO) { Api.call("session_delete", JSONObject().put("session_id", s.id).put("account_id", store.accountId)) } } catch (e: Exception) { } }
+                                        sessions = sessions.filter { it.id != s.id }
+                                        if (sessionId == s.id) startNewChat()
+                                    }.padding(6.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (sessions.isEmpty()) item { Text("no chats yet", color = Color(t.text).copy(alpha = 0.5f), fontSize = 12.sp, modifier = Modifier.padding(top = 12.dp)) }
+                }
+                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(color = Color(t.accent), shape = RoundedCornerShape(50), modifier = Modifier.clickable { drawerOpen = false; onNavigate("memory") }) {
+                        Text(store.accountId.take(1).uppercase(), color = Color(t.bg), fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+                        Text(store.accountId, color = Color(t.text), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(roleLabel, color = Color(t.text).copy(alpha = 0.55f), fontSize = 11.sp, maxLines = 1)
+                    }
+                }
+                Text("\u2699  Settings", color = Color(t.text), fontSize = 14.sp, modifier = Modifier.fillMaxWidth().clickable { drawerOpen = false; onNavigate("settings") }.padding(vertical = 7.dp))
+                Text("\u25C9  Profile & memory", color = Color(t.text), fontSize = 14.sp, modifier = Modifier.fillMaxWidth().clickable { drawerOpen = false; onNavigate("memory") }.padding(vertical = 7.dp))
+            }
+        }
+    }
+
+    if (renameTarget != null) {
+        val rt = renameTarget!!
+        AlertDialog(onDismissRequest = { renameTarget = null }, title = { Text("rename chat", color = Color(t.accent)) }, text = {
+            OutlinedTextField(value = renameText, onValueChange = { renameText = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color(t.accent), unfocusedBorderColor = Color(t.accent).copy(alpha = 0.35f), cursorColor = Color(t.accent), focusedTextColor = Color(t.text), unfocusedTextColor = Color(t.text)))
+        }, confirmButton = {
+            TextButton(onClick = {
+                val title = renameText.trim().ifBlank { "New chat" }
+                scope.launch { try { withContext(Dispatchers.IO) { Api.call("session_rename", JSONObject().put("session_id", rt.id).put("title", title).put("account_id", store.accountId)) } } catch (e: Exception) { } }
+                sessions = sessions.map { if (it.id == rt.id) ChatSession(it.id, title, it.updatedAt) else it }
+                renameTarget = null
+            }) { Text("save", color = Color(t.accent)) }
+        }, dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("cancel", color = Color(t.text).copy(alpha = 0.6f)) } })
+    }
+
+    if (showAttach) {
+        AlertDialog(onDismissRequest = { showAttach = false }, title = { Text("attach", color = Color(t.accent)) }, text = { Text("pick what to attach to your message", color = Color(t.text)) },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { showAttach = false; imgPicker.launch("image/*") }) { Text("image", color = Color(t.accent)) }
+                    TextButton(onClick = { showAttach = false; docPicker.launch("text/*") }) { Text("document", color = Color(t.accent2)) }
+                }
+            },
+            dismissButton = { TextButton(onClick = { showAttach = false }) { Text("cancel", color = Color(t.text).copy(alpha = 0.6f)) } })
     }
 
     val p = pending
@@ -490,19 +577,39 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
 fun runMintCmd(ctx: Context, store: Store, scope: kotlinx.coroutines.CoroutineScope, messages: MutableList<ChatMsg>, cmd: String) {
     val token = store.ghToken
     if (token.isBlank()) { messages.add(ChatMsg("assistant", "connect a GitHub token in Connectors first (classic token with repo + workflow scope).", "mint")); return }
-    messages.add(ChatMsg("assistant", "running in Linux Mint (cloud): " + cmd, "mint"))
+    val low = cmd.trim().lowercase()
+    val buildApk = low == "apk" || low.startsWith("build apk") || low.startsWith("build the apk") || low.startsWith("apk ") || low.startsWith("apk-") || low.startsWith("apk:")
+    messages.add(ChatMsg("assistant", if (buildApk) "starting an APK build in the Linux Mint cloud (Nova + Novex). it takes a few minutes." else "running in Linux Mint (cloud): " + cmd, "mint"))
     scope.launch {
         try {
             val rid = "m" + System.currentTimeMillis()
-            withContext(Dispatchers.IO) { Gh.dispatchMint(token, cmd, rid) }
+            withContext(Dispatchers.IO) { if (buildApk) GhApk.dispatch(token, rid) else Gh.dispatchMint(token, cmd, rid) }
             var out: JSONObject? = null
-            for (i in 0..40) {
-                delay(3000)
+            val tries = if (buildApk) 240 else 40
+            val step = if (buildApk) 5000L else 3000L
+            for (i in 0..tries) {
+                delay(step)
                 out = withContext(Dispatchers.IO) { Gh.mintResult(token, rid) }
                 if (out != null) break
             }
-            if (out == null) messages.add(ChatMsg("assistant", "mint run queued but slow \u2014 try again in a minute or check Actions on GitHub.", "mint"))
-            else {
+            if (out == null) {
+                messages.add(ChatMsg("assistant", if (buildApk) "the APK build is still running \u2014 it lands on the mint-latest release when done." else "mint run queued but slow \u2014 try again in a minute or check Actions on GitHub.", "mint"))
+            } else if (buildApk) {
+                val exit = out.optInt("exit", -1)
+                if (exit == 0) {
+                    val links = ArrayList<Pair<String, String>>()
+                    val arr = out.optJSONArray("apks")
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        links.add(Pair(o.optString("name") + "  \u00b7  " + o.optString("size_mb") + " MB  \u00b7  sha256 " + o.optString("sha256").take(16) + "\u2026", o.optString("url")))
+                    }
+                    val mine = links.filter { it.first.startsWith(if (IS_NOVEX) "novex" else "nova") }
+                    messages.add(ChatMsg("assistant", "built the full APKs \u2014 tap a file to download and install it", "mint \u00b7 exit 0", links = if (mine.isNotEmpty()) mine else links))
+                } else {
+                    val o = out.optString("output", "")
+                    messages.add(ChatMsg("assistant", "the APK build failed\n```bash\n" + o.takeLast(3000).replace("```", "'''") + "\n```", "mint \u00b7 exit " + exit))
+                }
+            } else {
                 val exit = out.optInt("exit", -1)
                 val o = out.optString("output", "")
                 messages.add(ChatMsg("assistant", "```bash\n" + o.takeLast(4000).replace("```", "'''") + "\n```", "mint \u00b7 exit " + exit))
@@ -708,7 +815,7 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         Row2("Themes & theme editor") { onNavigate("themes") }
         Row2("Voice picker") { onNavigate("voice") }
         Row2("Permissions checklist") { onNavigate("permissions") }
-        Row2("Connectors (GitHub, Gmail, WhatsApp, SMS, Drive, Supabase, calendar, contacts)") { onNavigate("connectors") }
+        Row2("Connectors (GitHub, notifications, links)") { onNavigate("connectors") }
         Row2("Notes & reminders") { onNavigate("notes") }
         Row2("Browser (in-app, readable)") { onNavigate("browser") }
         Row2("Linux Mint terminal (cloud)") { onNavigate("terminal") }
@@ -756,7 +863,7 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         }
         if (status.isNotBlank()) Text(status, color = Color(t.accent2), fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
         Text("About", color = Color(t.accent), fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp))
-        Text(if (IS_NOVEX) "Novex 1.2 (" + BuildConfig.APPLICATION_ID + "). Own from-scratch model + free heavy fallback chain (x-ai first for coding/reasoning/phone), vision, images, memory, distillation, Mint cloud shell." else "Nova 1.2 (" + BuildConfig.APPLICATION_ID + "). Own from-scratch model only (nova-v1, ~3.4M params), built by Ace.", color = Color(t.text).copy(alpha = 0.8f), fontSize = 12.sp)
+        Text(if (IS_NOVEX) "Novex 1.3 (" + BuildConfig.APPLICATION_ID + ") \u00b7 tier " + BuildConfig.MODEL_TIER + ". Own from-scratch tier model + free heavy fallback chain, vision, images, memory, distillation, Mint cloud shell." else "Nova 1.3 (" + BuildConfig.APPLICATION_ID + ") \u00b7 tier " + BuildConfig.MODEL_TIER + ". Own from-scratch tier model, built by Ace.", color = Color(t.text).copy(alpha = 0.8f), fontSize = 12.sp)
         Text("account: " + store.accountId + " (shared between Nova and Novex)", color = Color(t.text).copy(alpha = 0.6f), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
     }
 }
