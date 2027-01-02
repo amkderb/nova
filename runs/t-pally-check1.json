@@ -1,0 +1,1 @@
+{"id": "t-pally-check1", "command": "echo mint-ok && ls /root/.local/bin && head -3 /root/minecraft-dev/build.gradle", "exit": 0, "output": "mint-ok\nbrave\ncode\ngradle-mc\nprism\nwa-web\nplugins {\n    id 'fabric-loom' version '1.7-SNAPSHOT'\n    id 'java'\n"}
