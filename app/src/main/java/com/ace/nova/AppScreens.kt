@@ -77,6 +77,8 @@ class MainActivity : ComponentActivity() {
         Notify.ensureChannels(this)
         tts = TtsManager(this, store)
         ProactiveWorker.schedule(this)
+        BackgroundSyncWorker.schedule(this)
+        if (store.backgroundWork) BackgroundWork.start(this)
         handleIntent(intent)
         setContent { AppRoot(this, store, tts) }
     }
@@ -133,6 +135,9 @@ fun AppRoot(activity: MainActivity, store: Store, tts: TtsManager) {
                     "browser" -> BrowserScreen(store, t, { scr = "settings" })
                     "terminal" -> TerminalScreen(store, t, { scr = "settings" })
                     "screencontrol" -> ScreenControlScreen(store, t, { scr = "settings" })
+                    "messages" -> MessagesScreen(store, t) { scr = "settings" }
+                    "tasks" -> TaskRunnerScreen(store, t) { scr = "settings" }
+                    "mintdesktop" -> MintDesktopScreen(store, t) { scr = "settings" }
                     "accounts" -> AccountsScreen(store, t, { scr = "settings" }, { bump(); scr = "chat" })
                     "model" -> ModelConfigScreen(store, t, { scr = "settings" }, bump)
                     "debug" -> DebugScreen(store, t, { scr = "settings" })
@@ -268,6 +273,16 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
             try {
                 val body = JSONObject().put("account_id", store.accountId).put("message", text).put("coding", coding).put("web", web && store.permit("web")).put("local_time", Api.nowIso())
                 if (sessionId.isNotBlank()) body.put("session_id", sessionId)
+                try {
+                    if (store.screenWatch && !store.screenWatchPaused) {
+                        val sc = ScreenWatch.digest(store)
+                        if (sc.isNotBlank()) body.put("screen_context", sc)
+                    }
+                    val smc = MessageCenter.smsDigest(store)
+                    if (smc.isNotBlank()) body.put("sms_context", smc)
+                    val wac = MessageCenter.whatsappDigest(store)
+                    if (wac.isNotBlank()) body.put("whatsapp_context", wac)
+                } catch (e: Exception) { }
                 if (IS_NOVEX && attach.isNotEmpty()) {
                     val arr = JSONArray()
                     for (a in attach) {
@@ -432,6 +447,7 @@ fun ChatScreen(activity: MainActivity, store: Store, tts: TtsManager, t: NovaThe
                         color = Color(t.accent2), fontSize = 11.sp, maxLines = 1
                     )
                 }
+                if (store.screenWatch) Text(if (store.screenWatchPaused) "paused" else "watch", color = if (store.screenWatchPaused) Color(t.text).copy(alpha = 0.55f) else Color(t.accent2), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 3.dp))
                 Text("code", color = if (coding) Color(t.accent) else Color(t.text).copy(alpha = 0.55f), fontSize = 12.sp, modifier = Modifier.clickable { coding = !coding; store.coding = coding }.padding(5.dp))
                 Text("web", color = if (web) Color(t.accent) else Color(t.text).copy(alpha = 0.55f), fontSize = 12.sp, modifier = Modifier.clickable { web = !web; store.web = web }.padding(5.dp))
             }
@@ -800,6 +816,9 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
     var qs by remember { mutableIntStateOf(store.quietStart) }
     var qe by remember { mutableIntStateOf(store.quietEnd) }
     var status by remember { mutableStateOf("") }
+    var watch by remember { mutableStateOf(store.screenWatch) }
+    var watchPaused by remember { mutableStateOf(store.screenWatchPaused) }
+    var bgWork by remember { mutableStateOf(store.backgroundWork) }
     val scope = rememberCoroutineScope()
     val audioPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) { WakeService.start(ctx); wake = true; store.wakeOn = true }
@@ -820,6 +839,9 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         Row2("Browser (in-app, readable)") { onNavigate("browser") }
         Row2("Linux Mint terminal (cloud)") { onNavigate("terminal") }
         Row2("Screen control panel") { onNavigate("screencontrol") }
+        Row2("Messages context (full SMS + WhatsApp)") { onNavigate("messages") }
+        Row2("Device task runner (multi-step tasks)") { onNavigate("tasks") }
+        Row2("Mint desktop (VNC viewer + key buttons)") { onNavigate("mintdesktop") }
         Row2("Model & fallback (own model, heavy chain)") { onNavigate("model") }
         if (store.prefs.getBoolean("is_dev", false)) Row2("Debug (server state, logs, action log)") { onNavigate("debug") }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
@@ -834,6 +856,34 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Text("Speak replies aloud", color = Color(t.text), modifier = Modifier.weight(1f))
             Switch(checked = speak, onCheckedChange = { speak = it; store.autoSpeak = it })
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Screen watch", color = Color(t.text))
+                Text(if (!ScreenControl.enabled(ctx)) "needs the accessibility service on" else if (watchPaused) "paused" else if (watch) "on - reads real screen changes, skips password fields" else "off", color = Color(t.accent2), fontSize = 10.sp)
+            }
+            Switch(checked = watch, onCheckedChange = { on ->
+                watch = on
+                store.screenWatch = on
+                if (!on) { watchPaused = false; store.screenWatchPaused = false }
+                ScreenWatch.updateIndicator(ctx, store)
+                if (on && !ScreenControl.enabled(ctx)) status = "turn on the accessibility service for screen watch"
+            })
+        }
+        if (watch) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            Text("Pause screen watch", color = Color(t.text), fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Switch(checked = watchPaused, onCheckedChange = { p -> watchPaused = p; store.screenWatchPaused = p; ScreenWatch.updateIndicator(ctx, store) })
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Background work", color = Color(t.text))
+                Text(if (bgWork) "on - screen watch, message sync and queued tasks keep going with the screen off or locked" else "off", color = Color(t.accent2), fontSize = 10.sp)
+            }
+            Switch(checked = bgWork, onCheckedChange = { on ->
+                bgWork = on
+                BackgroundWork.setEnabled(ctx, store, on)
+                status = if (on) "background work on" else "background work off"
+            })
         }
         Text("quiet hours (proactive notifications are held)", color = Color(t.accent2), fontSize = 12.sp)
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -863,7 +913,7 @@ fun SettingsScreen(store: Store, t: NovaTheme, onBack: () -> Unit, onNavigate: (
         }
         if (status.isNotBlank()) Text(status, color = Color(t.accent2), fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
         Text("About", color = Color(t.accent), fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp))
-        Text(if (IS_NOVEX) "Novex 1.3 (" + BuildConfig.APPLICATION_ID + ") \u00b7 tier " + BuildConfig.MODEL_TIER + ". Own from-scratch tier model + free heavy fallback chain, vision, images, memory, distillation, Mint cloud shell." else "Nova 1.3 (" + BuildConfig.APPLICATION_ID + ") \u00b7 tier " + BuildConfig.MODEL_TIER + ". Own from-scratch tier model, built by Ace.", color = Color(t.text).copy(alpha = 0.8f), fontSize = 12.sp)
+        Text(if (IS_NOVEX) "Novex 1.5 (" + BuildConfig.APPLICATION_ID + ") \u00b7 tier " + BuildConfig.MODEL_TIER + ". Own from-scratch tier model + free heavy fallback chain, vision, images, memory, distillation, Mint cloud shell." else "Nova 1.5 (" + BuildConfig.APPLICATION_ID + ") \u00b7 tier " + BuildConfig.MODEL_TIER + ". Own from-scratch tier model, built by Ace.", color = Color(t.text).copy(alpha = 0.8f), fontSize = 12.sp)
         Text("account: " + store.accountId + " (shared between Nova and Novex)", color = Color(t.text).copy(alpha = 0.6f), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
     }
 }
