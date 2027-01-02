@@ -1,0 +1,1 @@
+{"id": "t-pally-check2", "command": "test -x /root/.local/share/code/bin/code && test -f /root/minecraft-dev/gradle.properties && test -f /root/.mint/wa-readonly/readonly.js && echo persisted-ok && ls /root/.local/bin", "exit": 0, "output": "persisted-ok\nbrave\ncode\ngradle-mc\nprism\nwa-web\n"}
