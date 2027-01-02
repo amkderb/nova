@@ -37,12 +37,16 @@ object Notify {
     const val CH_PROACTIVE = "nova_proactive"
     const val CH_REMINDERS = "nova_reminders"
     const val CH_WAKE = "nova_wake"
+    const val CH_WATCH = "nova_watch"
+    const val CH_BG = "nova_background"
 
     fun ensureChannels(ctx: Context) {
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(NotificationChannel(CH_PROACTIVE, "Proactive messages", NotificationManager.IMPORTANCE_DEFAULT))
         nm.createNotificationChannel(NotificationChannel(CH_REMINDERS, "Reminders", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_WAKE, "Wake word listener", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_WATCH, "Screen watch", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_BG, "Background work", NotificationManager.IMPORTANCE_LOW))
     }
 
     fun show(ctx: Context, id: Int, channel: String, title: String, text: String) {
@@ -99,6 +103,8 @@ class BootReceiver : BroadcastReceiver() {
         val store = Store(ctx.applicationContext)
         ReminderScheduler.rescheduleAll(ctx, store)
         ProactiveWorker.schedule(ctx)
+        BackgroundSyncWorker.schedule(ctx)
+        if (store.backgroundWork) BackgroundWork.start(ctx)
     }
 }
 
@@ -150,6 +156,7 @@ object ScreenControl {
     }
     private fun collect(n: AccessibilityNodeInfo?, out: StringBuilder, depth: Int) {
         if (n == null || depth > 30 || out.length > 3800) return
+        if (n.isPassword) return
         val t = n.text?.toString()?.trim().orEmpty()
         val d = n.contentDescription?.toString()?.trim().orEmpty()
         if (t.isNotEmpty()) out.append(t).append("\n")
@@ -202,11 +209,26 @@ object ScreenControl {
     }
     fun back(): String { service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); return "back" }
     fun home(): String { service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME); return "home" }
+    fun scroll(direction: String): String {
+        val s = service ?: return "screen control is off"
+        val dm = s.resources.displayMetrics
+        val x = dm.widthPixels / 2f
+        val h = dm.heightPixels.toFloat()
+        val up = direction.lowercase() == "up"
+        val sy = if (up) h * 0.3f else h * 0.75f
+        val ey = if (up) h * 0.75f else h * 0.3f
+        val path = Path().apply { moveTo(x, sy); lineTo(x, ey) }
+        val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 300)).build()
+        s.dispatchGesture(g, null, null)
+        return "scrolled $direction"
+    }
 }
 
 class NovaAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() { super.onServiceConnected(); ScreenControl.service = this }
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) { }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        ScreenWatch.onEvent(this, event)
+    }
     override fun onInterrupt() { }
     override fun onDestroy() { if (ScreenControl.service === this) ScreenControl.service = null; super.onDestroy() }
 }
@@ -219,7 +241,12 @@ class NovaNotificationListener : NotificationListenerService() {
             val title = ex.getCharSequence("android.title")?.toString() ?: return
             val text = ex.getCharSequence("android.text")?.toString() ?: ""
             val app = try { val pm = packageManager; pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString() } catch (e: Exception) { sbn.packageName }
-            Store(applicationContext).addNotificationLine(app, title, text)
+            val store = Store(applicationContext)
+            store.addNotificationLine(app, title, text)
+            if (sbn.packageName == "com.whatsapp" || sbn.packageName == "com.whatsapp.w4b") {
+                val conv = ex.getCharSequence("android.conversationTitle")?.toString() ?: ""
+                MessageCenter.addWhatsApp(store, app, title, text, conv)
+            }
         } catch (e: Exception) { }
     }
 }
@@ -267,6 +294,7 @@ object DeviceActions {
                 "screen_type" -> ScreenControl.typeText(act.optString("text", ""))
                 "screen_back" -> ScreenControl.back()
                 "screen_home" -> ScreenControl.home()
+                "screen_scroll" -> ScreenControl.scroll(act.optString("direction", "down"))
                 else -> "unknown action"
             }
         } catch (e: Exception) { "failed: " + (e.message ?: "error") }
