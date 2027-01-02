@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: Command to run in the Linux Mint container
+        description: Command to run in the Linux Mint container (or "desktop")
         required: true
       run_id:
         description: Result id
@@ -13,38 +13,150 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: mint-shell
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
     container: linuxmintd/mint22.2-amd64
-    timeout-minutes: 10
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.inputs.run_id }}
+      CMD: ${{ github.event.inputs.command }}
     steps:
-      - name: Run the command
-        env:
-          CMD: ${{ github.event.inputs.command }}
-          RUN_ID: ${{ github.event.inputs.run_id }}
+      - uses: actions/checkout@v4
+
+      - name: Load saved Mint home state
+        shell: bash
         run: |
           set +e
-          export DEBIAN_FRONTEND=noninteractive
-          OUT=$(timeout 240 bash -lc "$CMD" 2>&1)
-          CODE=$?
-          OUT_ESC=$(printf '%s' "$OUT" | tail -c 12000 | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))')
-          mkdir -p /tmp/result
-          printf '{"id":"%s","command":%s,"exit":%s,"output":%s}' "$RUN_ID" "$CMD_JSON" "$CODE" "$OUT_ESC" > /tmp/result/out.json
-          cat /tmp/result/out.json
-        # CMD_JSON is filled in the next step by python
-      - name: Publish result to branch mint-shell
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_ID: ${{ github.event.inputs.run_id }}
-        run: |
-          if [ -f /tmp/result/out.json ]; then RES=/tmp/result/out.json; else RES=$(mktemp); echo '{"error":"no output"}' > $RES; fi
-          B64=$(base64 -w0 "$RES")
-          API="https://api.github.com/repos/${{ github.repository }}/contents/runs/$RUN_ID.json"
-          # ensure branch exists
-          BR=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/git/ref/heads/mint-shell")
-          if [ "$BR" != "200" ]; then
-            SHA=$(curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/git/ref/heads/main" | python3 -c 'import sys,json;print(json.load(sys.stdin)["object"]["sha"])')
-            curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/git/refs" -d "{\"ref\":\"refs/heads/mint-shell\",\"sha\":\"$SHA\"}" > /dev/null
+          mkdir -p /root/.mint /tmp/result
+          URL=$(curl -sL -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/tags/mint-state" | python3 -c "import sys,json
+try:
+  d=json.load(sys.stdin)
+  print(next((a['url'] for a in d.get('assets',[]) if a['name']=='home.tar.gz'), ''))
+except Exception:
+  print('')")
+          if [ -n "$URL" ]; then
+            echo "loading saved Mint home state"
+            curl -sL -H "Authorization: token $GH_TOKEN" -H "Accept: application/octet-stream" "$URL" -o /tmp/home.tar.gz
+            if [ -s /tmp/home.tar.gz ]; then
+              tar -xzf /tmp/home.tar.gz -C / 2>/dev/null
+              echo "state loaded"
+            fi
+            rm -f /tmp/home.tar.gz
+          else
+            echo "no saved state yet, first run"
           fi
-          curl -s -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" "$API" -d "{\"message\":\"mint run $RUN_ID\",\"content\":\"$B64\",\"branch\":\"mint-shell\"}" | head -c 200
+
+      - name: Pre-install apps once into the saved home
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/mint/setup.sh"
+
+      - name: Run the command
+        shell: bash
+        run: |
+          set +e
+          export PATH=/root/.local/bin:/root/.local/gradle/bin:/root/.local/jdk/bin:$PATH
+          export JAVA_HOME=/root/.local/jdk
+          if [ "$CMD" = "desktop" ]; then
+            bash "$GITHUB_WORKSPACE/mint/desktop.sh" > /tmp/desktop.log 2>&1 &
+            for i in $(seq 1 90); do
+              [ -f /tmp/desktop.env ] && break
+              sleep 2
+            done
+            if [ -f /tmp/desktop.env ]; then
+              set -a
+              source /tmp/desktop.env
+              set +a
+              python3 - <<'PY' > /tmp/early.json
+import json, os
+print(json.dumps({"id": os.environ["RUN_ID"], "command": "desktop", "exit": 0, "output": "desktop started",
+  "vnc_url": os.environ.get("VNC_URL", ""), "keys_url": os.environ.get("KEYS_URL", ""), "key_token": os.environ.get("KEY_TOKEN", "")}))
+PY
+              python3 "$GITHUB_WORKSPACE/mint/publish.py" "$RUN_ID" /tmp/early.json
+              echo "desktop published"
+              sleep 2400
+            else
+              python3 - <<'PY' > /tmp/result/out.json
+import json, os
+log = open("/tmp/desktop.log", errors="replace").read()[-4000:] if os.path.exists("/tmp/desktop.log") else "no log"
+print(json.dumps({"id": os.environ["RUN_ID"], "command": "desktop", "exit": 1, "output": log}))
+PY
+              python3 "$GITHUB_WORKSPACE/mint/publish.py" "$RUN_ID" /tmp/result/out.json
+            fi
+            pkill -f "cloudflar[d]" || true
+            pkill -f "websockif[y]" || true
+            pkill -f "x11vn[c]" || true
+            pkill -f "Xvf[b]" || true
+            pkill -f "brave-browse[r]" || true
+            pkill -f "key_serve[r].py" || true
+            python3 - <<'PY' > /tmp/result/out.json
+import json, os
+print(json.dumps({"id": os.environ["RUN_ID"], "command": "desktop", "exit": 0, "output": "desktop session ended, saving state"}))
+PY
+            python3 "$GITHUB_WORKSPACE/mint/publish.py" "$RUN_ID" /tmp/result/out.json
+          else
+            timeout 1200 bash -lc "$CMD" > /tmp/cmd_out.txt 2>&1
+            CODE=$?
+            echo "$CODE" > /tmp/cmd_code.txt
+            python3 - <<'PY' > /tmp/result/out.json
+import json, os
+code = int(open("/tmp/cmd_code.txt").read().strip() or "1")
+out = open("/tmp/cmd_out.txt", errors="replace").read()[-12000:]
+print(json.dumps({"id": os.environ["RUN_ID"], "command": os.environ["CMD"], "exit": code, "output": out}))
+PY
+            python3 "$GITHUB_WORKSPACE/mint/publish.py" "$RUN_ID" /tmp/result/out.json
+          fi
+
+      - name: Save the Mint home state
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          pkill -f "cloudflar[d]" || true
+          pkill -f "websockif[y]" || true
+          pkill -f "x11vn[c]" || true
+          pkill -f "Xvf[b]" || true
+          pkill -f "brave-browse[r]" || true
+          pkill -f "key_serve[r].py" || true
+          sleep 1
+          cd /
+          tar --ignore-failed-read --warning=no-file-changed \
+            --exclude='root/.cache' --exclude='root/.gradle/caches' --exclude='root/.gradle/daemon' \
+            --exclude='root/.config/BraveSoftware/Brave-Browser/*/Cache' --exclude='root/.mint/tmp' \
+            -czf /tmp/home.tar.gz root 2>/dev/null || tar --ignore-failed-read -czf /tmp/home.tar.gz root
+          ls -lh /tmp/home.tar.gz
+          python3 - <<'PY'
+import json, os, urllib.request
+token = os.environ["GH_TOKEN"]
+repo = os.environ["REPO"]
+api = "https://api.github.com/repos/" + repo
+def req(method, url, data=None, raw=None, ctype="application/json"):
+    body = raw if raw is not None else (json.dumps(data).encode() if data is not None else None)
+    r = urllib.request.Request(url, data=body, method=method, headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json", "Content-Type": ctype})
+    try:
+        with urllib.request.urlopen(r, timeout=600) as resp:
+            t = resp.read().decode()
+            try:
+                return resp.status, json.loads(t)
+            except Exception:
+                return resp.status, {"text": t}
+    except Exception as e:
+        return 0, {"error": str(e)}
+st, rel = req("GET", api + "/releases/tags/mint-state")
+if st != 200:
+    st, rel = req("POST", api + "/releases", {"tag_name": "mint-state", "name": "Mint saved home state", "body": "Saved home folder for the persistent Mint machine (apps, browser profile, WhatsApp Web session, dev setup).", "prerelease": True})
+for a in rel.get("assets", []):
+    if a.get("name") == "home.tar.gz":
+        req("DELETE", api + "/releases/assets/" + str(a["id"]))
+upload = rel.get("upload_url", "").split("{")[0]
+if upload:
+    data = open("/tmp/home.tar.gz", "rb").read()
+    st, out = req("POST", upload + "?name=home.tar.gz", raw=data, ctype="application/gzip")
+    print("uploaded state:", st)
+PY
