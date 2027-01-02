@@ -1,0 +1,46 @@
+name: Profile update
+
+on:
+  workflow_dispatch:
+    inputs:
+      facts_add:
+        description: 'facts to add, one per line'
+        default: ''
+      instructions_add:
+        description: 'instructions to append'
+        default: ''
+
+permissions: {}
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Save profile
+        env:
+          FACTS_ADD: ${{ github.event.inputs.facts_add }}
+          INSTRUCTIONS_ADD: ${{ github.event.inputs.instructions_add }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          BASE = "https://wwomsattpwhyddvweutj.supabase.co/functions/v1/nova-chat"
+          KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind3b21zYXR0cHdoeWRkdndldXRqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNzMzNTQsImV4cCI6MjExMjg0OTM1NH0.mueDye9X5kfTfr4zJKzukoFoJgzoJZ2NBXBa6E8AATQ"
+
+          def call(body):
+              req = urllib.request.Request(BASE, data=json.dumps(body).encode(), headers={
+                  "apikey": KEY, "Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+              return json.loads(urllib.request.urlopen(req, timeout=60).read())
+
+          cur = call({"action": "profile_get", "account_id": "ace"}).get("profile") or {}
+          facts = list(cur.get("facts") or [])
+          added = [f.strip() for f in os.environ.get("FACTS_ADD", "").splitlines() if f.strip()]
+          newf = [f for f in added if f not in facts]
+          if newf:
+              facts = facts + newf
+          instr = cur.get("instructions") or ""
+          add = os.environ.get("INSTRUCTIONS_ADD", "").strip()
+          if add and add not in instr:
+              instr = (instr + (" " if instr else "") + add).strip()
+          res = call({"action": "profile_save", "account_id": "ace", "facts": facts, "instructions": instr})
+          print(json.dumps({"facts_added": newf, "instructions_len": len(instr), "ok": res.get("ok")}))
+          PY
